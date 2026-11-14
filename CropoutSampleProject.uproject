@@ -1,6 +1,6 @@
 {
 	"FileVersion": 3,
-	"EngineAssociation": "5.3",
+	"EngineAssociation": "5.9",
 	"Category": "Samples",
 	"Description": "",
 	"Modules": [
@@ -165,10 +165,6 @@
 			"Enabled": true
 		},
 		{
-			"Name": "MassEntity",
-			"Enabled": true
-		},
-		{
 			"Name": "MassGameplay",
 			"Enabled": true
 		},
@@ -187,8 +183,7 @@
 	],
 	"TargetPlatforms": [
 		"Android",
-		"Windows",
-		"HoloLens"
+		"Windows"
 	],
 	"EpicSampleNameHash": "2679385369"
 }

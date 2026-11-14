@@ -3,7 +3,6 @@
 
 #include "BridgePathfinderComponent.h"
 
-#include "Engine/Internal/Kismet/BlueprintTypeConversions.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
 // Sets default values for this component's properties
