@@ -1,0 +1,36 @@
+﻿Using bundled DotNet SDK version: 10.0 win-x64
+Running UnrealBuildTool: dotnet "..\..\Engine\Binaries\DotNET\UnrealBuildTool\UnrealBuildTool.dll" CropoutSampleProjectEditor Win64 Development -Project=X:\Unreal_Projects\Internal\CropoutSampleProject\CropoutSampleProject.uproject -WaitMutex -FromMsBuild
+Log file: C:\Users\HyperWorks\AppData\Local\UnrealBuildTool\Log.txt
+Determining max actions to execute in parallel (12 physical cores, 24 logical cores)
+  Executing up to 12 processes, one per physical core
+Using 'git status' to determine working set for adaptive non-unity build (X:\Unreal_Projects\Internal\CropoutSampleProject).
+Creating makefile for CropoutSampleProjectEditor (no existing makefile)
+UbaServer - Listening on 0.0.0.0:1345
+Warning: Plugin 'Fab' does not list plugin 'ToolsetRegistry' as a dependency, but module 'FabToolset' depends on module 'ToolsetRegistry'.
+UHT compiled-in object format Default
+Building CropoutSampleProjectEditor...
+===== Toolchain Information =====
+Using ISPC compiler (X:\Unreal_Installs\UE_5.9\Engine\Source\ThirdParty\Intel\ISPC\bin\Windows\ispc.exe)
+  Intel(r) Implicit SPMD Program Compiler (Intel(r) ISPC), 1.24.0 (build commit  @ 20250404, LLVM 18.1.2) 
+Using Visual Studio 14.44.35223 toolchain (C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207) and Windows 10.0.26100.0 SDK (C:\Program Files (x86)\Windows Kits\10).
+===== End Toolchain Information =====
+Using Unreal Build Accelerator local executor to run 12 action(s)
+  CPU 12 physical cores, 24 logical cores
+  Memory 31.91 GB physical, 30.57 GB/62.41 GB committed
+  UBA Storage capacity 40 GB
+[1/12] Compile Resource [x64] Default.rc2
+[2/12] Compile [x64] SharedPCH.UnrealEd.Project.ValApi.ValExpApi.Cpp20.cpp
+[3/12] Compile [x64] BridgePathfinderComponent.cpp
+X:\Unreal_Projects\Internal\CropoutSampleProject\Source\CropoutSampleProject\BridgePathfinderComponent.cpp(6,1): fatal error C1083: Cannot open include file: 'Engine/Internal/Kismet/BlueprintTypeConversions.h': No such file or directory
+#include "Engine/Internal/Kismet/BlueprintTypeConversions.h"
+^
+[4/12] Compile [x64] CropoutSampleProject.cpp
+[5/12] Compile [x64] PerModuleInline.gen.cpp
+[6/12] Compile [x64] PlaceableActor.cpp
+[7/12] Compile [x64] CustomBoundsActor.cpp
+[8/12] Compile [x64] BlueprintHelpers.cpp
+[9/12] Compile [x64] Module.CropoutSampleProject.gen.cpp
+Total time in Unreal Build Accelerator local executor: 45.13 seconds
+
+Result: Failed (OtherCompilationError)
+Trace written to file C:\Users\HyperWorks\AppData\Local\UnrealBuildTool\Trace.uba with size 19.1kb
