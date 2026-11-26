@@ -179,6 +179,22 @@
 		{
 			"Name": "GameplayStateTree",
 			"Enabled": true
+		},
+		{
+			"Name": "UnrealCanvasAnnotations",
+			"Enabled": true
+		},
+		{
+			"Name": "UnrealCanvasBridge",
+			"Enabled": true
+		},
+		{
+			"Name": "Kimodo",
+			"Enabled": true
+		},
+		{
+			"Name": "UAFAnimGen",
+			"Enabled": true
 		}
 	],
 	"TargetPlatforms": [
