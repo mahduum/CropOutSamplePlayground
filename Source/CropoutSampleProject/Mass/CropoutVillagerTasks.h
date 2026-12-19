@@ -1,0 +1,520 @@
+#pragma once
+
+// The villager's behaviour: nodes for the StateTree asset ST_VillagerMass. They replace the Behavior Trees, the Blackboard,
+// the BTT_ task Blueprints and the AI controllers.
+//
+// THE TREE. States are tried from top to bottom, the first one whose conditions are true and whose tasks do not fail wins:
+//
+//   Root        on event Villager.JobChanged: choose again from here
+//     Deliver   if Is Carrying        Find Nearest Actor (town center)  > Walk > Put Down
+//     Collect   if job Food/Wood/Stone  Find Nearest Actor (job as tag) > Walk > Gather
+//     Farming   if job Farming        Work On Crop (Find Nearest Actor  > Walk > Farm), else Wait For Crops
+//     Build     if job Build          Find Nearest Actor (tag Build)    > Walk > Construct
+//     Idle      always possible       Walk (Find Wander Location) > Nap, or Recover (teleport) if there is no path
+//     Back To Idle   Set Job Idle, when nothing is left to do for the job
+//     Retry          short Wait, so that a failure cannot repeat every frame
+//   A finished cycle returns to Root. After gathering, Is Carrying is true, so Deliver wins: no explicit "next step".
+//
+//   Every "Walk" state has two tasks: one of our finders, then the engine's NavMesh Path Follow. The finder's output
+//   TargetLocation is bound to the input of Path Follow in the asset.
+//
+// HOW A NODE IS BUILT. A node is a struct that exists ONCE in the asset and is shared by all villagers. Therefore all its
+// functions are const, and nothing about a single villager may be stored in it. Data has two other places:
+//   - Instance data (the ...InstanceData structs): one copy per villager while the state is active. Categories have a
+//     meaning in the editor: Parameter = setting, Input = must be bound, Output = other nodes can bind to it. Members
+//     without a category are private working memory, such as the remaining time.
+//   - External data: fragments and subsystems that belong to the entity or the world. A node asks for them with a handle
+//     (Link), declares how it uses them (GetDependencies) and reads them with Context.GetExternalData(Handle).
+//
+// SLEEPING TREES. This is the biggest difference to Behavior Trees. A Mass StateTree is not ticked every frame, but only
+// when somebody sends a SIGNAL for its entity. A villager that walks for ten seconds costs no decision time at all;
+// the path follow processor signals when the path is done. The price: a task that waits for something must arrange its own
+// wake-up call (WakeAfter), or the villager sleeps forever. If a villager just stands there, look for a missing signal.
+// DeltaTime in Tick is the time since the tree was last ticked, not the frame time, so counting down with it is correct.
+
+#include "Mass/CropoutMassTypes.h"
+#include "MassNavigationTypes.h"
+#include "MassStateTreeTypes.h"
+#include "Templates/SubclassOf.h"
+#include "CropoutVillagerTasks.generated.h"
+
+class UCropoutVillagerSubsystem;
+class UMassSignalSubsystem;
+class UNiagaraSystem;
+struct FAgentHeightFragment;
+struct FAgentRadiusFragment;
+struct FMassActorFragment;
+struct FMassMovementParameters;
+struct FMassMoveTargetFragment;
+struct FMassNavMeshShortPathFragment;
+struct FMassStateTreeExecutionContext;
+struct FTransformFragment;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Conditions
+// ---------------------------------------------------------------------------------------------------------------------
+
+USTRUCT()
+struct FCropoutJobConditionInstanceData
+{
+	GENERATED_BODY()
+
+	//~ EditAnywhere in instance data makes this a field of the node in the StateTree editor.
+	/** Job table rows this state handles. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	TArray<FName> Jobs;
+};
+
+/**
+ * The villager has one of the jobs.
+ * Replaces one Behavior Tree asset per job: the job is now data, and this condition on a state selects the branch.
+ */
+USTRUCT(meta = (DisplayName = "Cropout Has Job"))
+struct FCropoutJobCondition : public FMassStateTreeConditionBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutJobConditionInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual bool Link(FStateTreeLinker& Linker) override;
+	virtual void GetDependencies(UE::MassBehavior::FStateTreeDependencyBuilder& Builder) const override;
+	virtual bool TestCondition(FStateTreeExecutionContext& Context) const override;
+
+	//~ Not data, but the way to find it. The template type says what is needed, Link fills the handle when the asset loads.
+	TStateTreeExternalDataHandle<FCropoutVillagerFragment> VillagerHandle;
+};
+
+//~ Empty, as the condition has no settings per villager. Every node still needs an instance data type: without it
+//~ Context.GetInstanceData(*this) would fail, and the pattern stays the same everywhere.
+USTRUCT()
+struct FCropoutCarryingConditionInstanceData
+{
+	GENERATED_BODY()
+};
+
+/** The villager carries a resource that has to be delivered. */
+USTRUCT(meta = (DisplayName = "Cropout Is Carrying"))
+struct FCropoutCarryingCondition : public FMassStateTreeConditionBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutCarryingConditionInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual bool Link(FStateTreeLinker& Linker) override;
+	virtual void GetDependencies(UE::MassBehavior::FStateTreeDependencyBuilder& Builder) const override;
+	virtual bool TestCondition(FStateTreeExecutionContext& Context) const override;
+
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	bool bInvert = false;
+
+	TStateTreeExternalDataHandle<FCropoutVillagerFragment> VillagerHandle;
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Shared data access and helpers of all villager tasks.
+ *
+ * Every task gets the same data, even if it does not use all of it. This costs nothing at runtime: a tree is run by one
+ * processor, and the needs of all its nodes are added up for it anyway.
+ *
+ * May tasks touch actors? Only on the game thread. In UE 5.9 the processor that runs the trees is always there, because
+ * it uses UMassStateTreeSubsystem, which is game thread only. If Epic ever changes that, these tasks have to be revised.
+ */
+USTRUCT(meta = (Hidden))
+struct FCropoutVillagerTaskBase : public FMassStateTreeTaskBase
+{
+	GENERATED_BODY()
+
+protected:
+	virtual bool Link(FStateTreeLinker& Linker) override;
+	virtual void GetDependencies(UE::MassBehavior::FStateTreeDependencyBuilder& Builder) const override;
+
+	//~ The helpers are const and get the context passed in: see "How a node is built" at the top.
+	/** Wakes the villager's tree again after Delay. Mass trees only tick when signalled. */
+	void WakeAfter(FStateTreeExecutionContext& Context, float Delay) const;
+
+	/** Returns Status and makes sure the tree is ticked again, even after a long chain of instantly finished states. */
+	EStateTreeRunStatus Finish(FStateTreeExecutionContext& Context, EStateTreeRunStatus Status) const;
+
+	/** Stops moving and turns to FaceLocation, if set. */
+	void Stand(FStateTreeExecutionContext& Context, const TOptional<FVector>& FaceLocation = {}) const;
+
+	/** Hands a destination to the stock path follow task. */
+	void SetDestination(FStateTreeExecutionContext& Context, const FVector& Destination, FMassTargetLocation& OutTarget) const;
+
+	TStateTreeExternalDataHandle<FCropoutVillagerFragment> VillagerHandle;
+	TStateTreeExternalDataHandle<FCropoutVillagerVisualFragment> VisualHandle;
+	TStateTreeExternalDataHandle<FTransformFragment> TransformHandle;
+	TStateTreeExternalDataHandle<FAgentRadiusFragment> AgentRadiusHandle;
+	TStateTreeExternalDataHandle<FAgentHeightFragment> AgentHeightHandle;
+	TStateTreeExternalDataHandle<FMassMoveTargetFragment> MoveTargetHandle;
+	TStateTreeExternalDataHandle<FMassNavMeshShortPathFragment> ShortPathHandle;
+	TStateTreeExternalDataHandle<FMassMovementParameters> MovementParamsHandle;
+	TStateTreeExternalDataHandle<UMassSignalSubsystem> SignalSubsystemHandle;
+	TStateTreeExternalDataHandle<UCropoutVillagerSubsystem> VillagerSubsystemHandle;
+};
+
+/** Where to stand next to a target actor. */
+USTRUCT()
+struct FCropoutApproachSettings
+{
+	GENERATED_BODY()
+
+	/** Measure Distance from the edge of the target's bounds (buildings) instead of its center (trees, crops). */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	bool bFromBounds = false;
+
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "cm"))
+	float Distance = 100.f;
+
+	/** Directions tried around the target, starting on the villager's side. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "1", ClampMax = "32"))
+	int32 NumDirections = 8;
+};
+
+USTRUCT()
+struct FCropoutFindNearestActorInstanceData
+{
+	GENERATED_BODY()
+
+	/** Remember the found actor as work target or drop-off. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	ECropoutVillagerTarget Slot = ECropoutVillagerTarget::Work;
+
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	TSubclassOf<AActor> ActorClass;
+
+	/** Tags in order of preference: the next one is only tried when no actor with the previous one is reachable. Empty: any actor. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	TArray<FName> Tags;
+
+	/** Look for actors tagged with the villager's job instead of Tags. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	bool bUseJobAsTag = false;
+
+	/** First try the actor the player sent the villager to, if it matches the class and one of the tags. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	bool bPreferCommandTarget = false;
+
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	FCropoutApproachSettings Approach;
+
+	/** Give up after path tests to this many nearest actors per tag. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "1"))
+	int32 MaxPathTests = 16;
+};
+
+/**
+ * Finds the nearest actor that can be reached. Put it on a parent state: it keeps running, or fails if there is none.
+ * On the parent (Collect) and not on a child (Walk) because a failing parent task rejects the whole branch at once, and
+ * because the children then only deal with a target that exists. Replaces the EQS queries and BTT_FindNearestOfClass.
+ */
+USTRUCT(meta = (DisplayName = "Cropout Find Nearest Actor"))
+struct FCropoutFindNearestActorTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutFindNearestActorInstanceData;
+
+	FCropoutFindNearestActorTask();
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+
+USTRUCT()
+struct FCropoutFindApproachLocationInstanceData
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	ECropoutVillagerTarget Slot = ECropoutVillagerTarget::Work;
+
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	FCropoutApproachSettings Approach;
+
+	UPROPERTY(EditAnywhere, Category = Output)
+	FMassTargetLocation TargetLocation;
+};
+
+/**
+ * Reachable point next to the remembered actor. Place before NavMesh Path Follow and bind TargetLocation to it.
+ * It returns Running, although its work is done at once: a task that returns Succeeded completes the whole state, and the
+ * villager would never start to walk. Path Follow is the task that completes the state.
+ */
+USTRUCT(meta = (DisplayName = "Cropout Find Approach Location"))
+struct FCropoutFindApproachLocationTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutFindApproachLocationInstanceData;
+
+	FCropoutFindApproachLocationTask();
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+
+USTRUCT()
+struct FCropoutFindWanderLocationInstanceData
+{
+	GENERATED_BODY()
+
+	//~ FMassTargetLocation below is the engine type that NavMesh Path Follow expects, so the two can be bound.
+	/** Wander around the nearest actor of this class. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	TSubclassOf<AActor> AroundClass;
+
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "cm"))
+	float MinRadius = 400.f;
+
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "cm"))
+	float MaxRadius = 1000.f;
+
+	/** Random points tried before the task fails. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "1"))
+	int32 MaxTries = 8;
+
+	/** Put the villager there at once instead of walking. Use it to recover a villager that has no path. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	bool bTeleport = false;
+
+	UPROPERTY(EditAnywhere, Category = Output)
+	FMassTargetLocation TargetLocation;
+};
+
+/** Random point around an actor, to walk to (bind TargetLocation to NavMesh Path Follow) or to teleport to. */
+USTRUCT(meta = (DisplayName = "Cropout Find Wander Location"))
+struct FCropoutFindWanderLocationTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutFindWanderLocationInstanceData;
+
+	FCropoutFindWanderLocationTask();
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+
+USTRUCT()
+struct FCropoutWaitInstanceData
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "s"))
+	float Duration = 1.f;
+
+	/** Random time added or removed. The result is never negative. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "s"))
+	float RandomDeviation = 0.f;
+
+	UPROPERTY()
+	float Remaining = 0.f;
+};
+
+/**
+ * Stands still for a while.
+ * The simplest example of a waiting task and a good first one to read: EnterState starts the countdown and orders a wake-up
+ * call, Tick counts down and succeeds. Gather, Farm, Construct and Deliver follow the same pattern.
+ */
+USTRUCT(meta = (DisplayName = "Cropout Wait"))
+struct FCropoutWaitTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutWaitInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+};
+
+USTRUCT()
+struct FCropoutGatherInstanceData
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	float Remaining = 0.f;
+
+	//~ Kept here and not looked up in the villager: a new order clears the villager's targets before this task is exited.
+	/** Actor whose wobble this task started and still has to end. */
+	UPROPERTY()
+	TWeakObjectPtr<AActor> WobblingActor;
+};
+
+/**
+ * Works on the resource for the time given by its Interact, then picks up one load.
+ * Nothing starts a delivery here. The load is entity data (CarriedQuantity), and the Deliver state reacts to it.
+ */
+USTRUCT(meta = (DisplayName = "Cropout Gather"))
+struct FCropoutGatherTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutGatherInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+
+USTRUCT()
+struct FCropoutFarmInstanceData
+{
+	GENERATED_BODY()
+
+	/** Crop tag: needs work, gives nothing yet. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	FName ReadyTag = TEXT("Ready");
+
+	/** Crop tag: grown, gives its resource after the work. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	FName HarvestTag = TEXT("Harvest");
+
+	UPROPERTY()
+	float Remaining = 0.f;
+
+	UPROPERTY()
+	bool bHarvest = false;
+};
+
+/** Advances a crop by one stage. A grown crop is picked up, so the villager carries it afterwards. */
+USTRUCT(meta = (DisplayName = "Cropout Farm"))
+struct FCropoutFarmTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutFarmInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+
+USTRUCT()
+struct FCropoutConstructInstanceData
+{
+	GENERATED_BODY()
+
+	/** Time between two construction steps. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0.1", Units = "s"))
+	float StepInterval = 1.f;
+
+	/** Tag of an unfinished building. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	FName BuildTag = TEXT("Build");
+
+	UPROPERTY()
+	float Remaining = 0.f;
+};
+
+/** Works on the building until it is finished (possibly by others). */
+USTRUCT(meta = (DisplayName = "Cropout Construct"))
+struct FCropoutConstructTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutConstructInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+
+	void StartStep(FStateTreeExecutionContext& Context) const;
+};
+
+USTRUCT()
+struct FCropoutDeliverInstanceData
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "s"))
+	float Duration = 1.f;
+
+	UPROPERTY()
+	float Remaining = 0.f;
+};
+
+/** Puts the carried load down at the drop-off and adds it to the stock of the game mode. */
+USTRUCT(meta = (DisplayName = "Cropout Deliver Resource"))
+struct FCropoutDeliverTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutDeliverInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+
+USTRUCT()
+struct FCropoutSpawnNiagaraInstanceData
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	TObjectPtr<UNiagaraSystem> System;
+};
+
+/** Plays a one-shot effect on the villager's avatar, if it has one. Never ends the state by itself. */
+USTRUCT(meta = (DisplayName = "Cropout Spawn Niagara"))
+struct FCropoutSpawnNiagaraTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutSpawnNiagaraInstanceData;
+
+	FCropoutSpawnNiagaraTask();
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual bool Link(FStateTreeLinker& Linker) override;
+	virtual void GetDependencies(UE::MassBehavior::FStateTreeDependencyBuilder& Builder) const override;
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+
+	TStateTreeExternalDataHandle<FMassActorFragment> ActorHandle;
+};
+
+USTRUCT()
+struct FCropoutSetJobInstanceData
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	FName Job = TEXT("Idle");
+};
+
+/** Changes the villager's job, e.g. back to Idle when there is nothing left to do. */
+USTRUCT(meta = (DisplayName = "Cropout Set Job"))
+struct FCropoutSetJobTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutSetJobInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};

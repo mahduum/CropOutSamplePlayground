@@ -195,6 +195,10 @@
 		{
 			"Name": "UAFAnimGen",
 			"Enabled": true
+		},
+		{
+			"Name": "UAFMass",
+			"Enabled": true
 		}
 	],
 	"TargetPlatforms": [

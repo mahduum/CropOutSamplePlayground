@@ -8,9 +8,32 @@ public class CropoutSampleProject : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 	
-		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore" });
+		// Lets our files be included as "Mass/CropoutMassTypes.h", relative to the module folder
+		PublicIncludePaths.Add(ModuleDirectory);
 
-		PrivateDependencyModuleNames.AddRange(new string[] {  });
+		PublicDependencyModuleNames.AddRange(new string[]
+		{
+			"Core", "CoreUObject", "Engine", "InputCore", "DeveloperSettings", "GameplayTags", "Niagara", "NavigationSystem",
+
+			// Mass: entities, signals, spawning, movement and representation.
+			// A module is needed here for every engine class we derive from or call, otherwise linking fails.
+			//   MassEntity, MassCore    the core: entities, fragments, processors, queries
+			//   MassSignals             waking up entities (used for the StateTree)
+			//   MassCommon              basic fragments such as agent radius and height, names of the processor groups
+			//   MassSpawner             entity config assets, traits, spawning
+			//   MassActors              the link between an entity and its actor
+			//   MassMovement            velocity, forces, movement parameters
+			//   MassNavigation          move target, steering, orientation
+			//   MassNavMeshNavigation   walking along paths on the NavMesh
+			//   MassLOD                 distance to the camera and level of detail
+			//   MassRepresentation      showing entities as actors (or meshes)
+			// The plugins MassGameplay and MassAI contain most of them and are enabled in the .uproject.
+			"MassEntity", "MassCore", "MassSignals", "MassCommon", "MassSpawner", "MassActors",
+			"MassMovement", "MassNavigation", "MassNavMeshNavigation", "MassLOD", "MassRepresentation",
+
+			// Villager behaviour: StateTree tasks running on entities. MassAIBehavior connects StateTree with Mass.
+			"StateTreeModule", "MassAIBehavior"
+		});
 
 		// Uncomment if you are using Slate UI
 		// PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });
@@ -21,3 +44,4 @@ public class CropoutSampleProject : ModuleRules
 		// To include OnlineSubsystemSteam, add it to the plugins section in your uproject file with the Enabled attribute set to true
 	}
 }
+

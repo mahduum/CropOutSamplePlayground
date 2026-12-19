@@ -1,0 +1,239 @@
+#include "Mass/CropoutVillagerSubsystem.h"
+#include "Engine/DataTable.h"
+#include "Engine/World.h"
+#include "Mass/CropoutMassSettings.h"
+#include "Mass/CropoutMassTypes.h"
+#include "Mass/CropoutVillagerAvatar.h"
+#include "Mass/EntityFragments.h"
+#include "MassCommonFragments.h"
+#include "MassEntityConfigAsset.h"
+#include "MassEntityManager.h"
+#include "MassEntitySubsystem.h"
+#include "MassEntityView.h"
+#include "MassSignalSubsystem.h"
+#include "MassSpawnerSubsystem.h"
+#include "MassStateTreeFragments.h"
+#include "MassStateTreeSubsystem.h"
+#include "MassStateTreeTypes.h"
+#include "NavigationSystem.h"
+#include "StateTreeInstanceData.h"
+
+bool UCropoutVillagerSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
+{
+	// Not in editor worlds: the villagers only exist while playing.
+	return WorldType == EWorldType::Game || WorldType == EWorldType::PIE;
+}
+
+void UCropoutVillagerSubsystem::OnWorldBeginPlay(UWorld& InWorld)
+{
+	Super::OnWorldBeginPlay(InWorld);
+
+	const UCropoutMassSettings* Settings = GetDefault<UCropoutMassSettings>();
+	VillagerConfig = Settings->VillagerConfig.LoadSynchronous();
+	JobTable = Settings->JobTable.LoadSynchronous();
+}
+
+TStatId UCropoutVillagerSubsystem::GetStatId() const
+{
+	RETURN_QUICK_DECLARE_CYCLE_STAT(UCropoutVillagerSubsystem, STATGROUP_Tickables);
+}
+
+FMassEntityManager* UCropoutVillagerSubsystem::GetEntityManager() const
+{
+	UMassEntitySubsystem* EntitySubsystem = UWorld::GetSubsystem<UMassEntitySubsystem>(GetWorld());
+	return EntitySubsystem ? &EntitySubsystem->GetMutableEntityManager() : nullptr;
+}
+
+void UCropoutVillagerSubsystem::Tick(const float DeltaTime)
+{
+	Super::Tick(DeltaTime);
+
+	// RequiresDeferredCommands: see SpawnVillager.
+	const FMassEntityManager* EntityManager = GetEntityManager();
+	if (PendingSpawns.IsEmpty() || !EntityManager || EntityManager->RequiresDeferredCommands())
+	{
+		return;
+	}
+	// Take the list first: spawning could add new requests while we loop over it.
+	const TArray<FCropoutVillagerRecord> Records = MoveTemp(PendingSpawns);
+	PendingSpawns.Reset();
+	for (const FCropoutVillagerRecord& Record : Records)
+	{
+		SpawnNow(Record);
+	}
+}
+
+// Creating an entity changes the memory that processors loop over, so it is forbidden while they run. This happens here
+// for real: a villager finishes a house (StateTree task, called by a processor) > the house Blueprint asks the game mode for
+// two new villagers > SpawnVillager. RequiresDeferredCommands() is the engine's answer to "must changes to entities
+// wait right now?". If so, the request waits for the next Tick of this subsystem.
+// Inside a processor one would normally use Context.Defer(), which queues commands until processing is done. A list of our
+// own is simpler here, because spawning from a config is more than a single command.
+void UCropoutVillagerSubsystem::SpawnVillager(const FVector Location, const FName Job)
+{
+	FCropoutVillagerRecord Record;
+	Record.Location = Location;
+	Record.Job = Job;
+
+	const FMassEntityManager* EntityManager = GetEntityManager();
+	if (!EntityManager || EntityManager->RequiresDeferredCommands())
+	{
+		PendingSpawns.Add(Record);
+		return;
+	}
+	SpawnNow(Record);
+}
+
+void UCropoutVillagerSubsystem::SpawnNow(const FCropoutVillagerRecord& Record)
+{
+	UWorld* World = GetWorld();
+	UMassSpawnerSubsystem* Spawner = UWorld::GetSubsystem<UMassSpawnerSubsystem>(World);
+	if (!VillagerConfig || !Spawner)
+	{
+		UE_LOG(LogCropoutMass, Error, TEXT("Cannot spawn a villager: set the villager config in Project Settings > Game > Cropout Mass."));
+		return;
+	}
+
+	// Config asset > template: the first call runs BuildTemplate of all traits, later calls return the stored result.
+	const FMassEntityTemplate& Template = VillagerConfig->GetOrCreateEntityTemplate(*World);
+	if (!Template.IsValid())
+	{
+		UE_LOG(LogCropoutMass, Error, TEXT("%s does not produce a valid entity template."), *VillagerConfig->GetName());
+		return;
+	}
+
+	// Start on the NavMesh. Nothing pulls an entity down to the floor: there is no physics and no character movement. The
+	// height only follows the points of a path, so a villager spawned in the air would stay there until its first walk.
+	FVector Location = Record.Location;
+	FNavLocation NavLocation;
+	const UNavigationSystemV1* NavSystem = FNavigationSystem::GetCurrent<UNavigationSystemV1>(World);
+	if (NavSystem && NavSystem->ProjectPointToNavigation(Location, NavLocation, GetDefault<UCropoutMassSettings>()->NavProjectionExtent))
+	{
+		Location = NavLocation.Location;
+	}
+
+	// Observers are processors that react when a fragment is added to or removed from an entity. One of them copies the
+	// start position into the move target. As long as we hold the creation context they wait, so they see the values that
+	// are set below and not an entity at the world origin. They run when CreationContext goes out of scope at the end of
+	// this function.
+	// The StateTree is not started here: an ordinary processor (UMassStateTreeActivationProcessor) finds entities whose
+	// tree does not run yet and starts it when Mass is processed next.
+	TArray<FMassEntityHandle> Spawned;
+	const TSharedPtr<FMassEntityManager::FEntityCreationContext> CreationContext = Spawner->SpawnEntities(Template, 1, Spawned);
+	if (Spawned.IsEmpty())
+	{
+		return;
+	}
+
+	// FMassEntityView is the way to reach the data of ONE entity from outside of a processor. It looks up where the entity is
+	// stored, so it is slower than a query: good for single events like this one, wrong for a loop over everyone every frame.
+	// Use it at once and do not keep it, because the entity can move in memory.
+	const FMassEntityView View(*GetEntityManager(), Spawned[0]);
+	const FCropoutVillagerParameters& Parameters = View.GetConstSharedFragmentData<FCropoutVillagerParameters>();
+	View.GetFragmentData<FTransformFragment>().SetTransform(FTransform(FRotator(0.0, FMath::FRandRange(0.0, 360.0), 0.0), Location));
+	View.GetFragmentData<FCropoutVillagerVisualFragment>().AppearanceSeed = FMath::Rand();
+	// The NavMesh trait adds these with the engine's default size. The size decides which NavMesh is searched for paths: this
+	// project has a second agent ("EdgePadding", radius 400), so it has to match the agent "Main".
+	// "DataPtr" returns null if the entity has no such fragment, "Data" expects it to be there.
+	if (FAgentRadiusFragment* Radius = View.GetFragmentDataPtr<FAgentRadiusFragment>())
+	{
+		Radius->Radius = Parameters.AgentRadius;
+	}
+	if (FAgentHeightFragment* Height = View.GetFragmentDataPtr<FAgentHeightFragment>())
+	{
+		Height->Height = Parameters.AgentHeight;
+	}
+	if (IsValidJob(Record.Job))
+	{
+		View.GetFragmentData<FCropoutVillagerFragment>().Job = Record.Job;
+	}
+	Villagers.Add(Spawned[0]);
+}
+
+bool UCropoutVillagerSubsystem::IsValidJob(const FName Job) const
+{
+	return !Job.IsNone() && JobTable && JobTable->GetRowMap().Contains(Job);
+}
+
+// Static and without a tree notification, because the StateTree task Cropout Set Job uses it from inside the tree.
+void UCropoutVillagerSubsystem::ApplyJob(FCropoutVillagerFragment& Villager, const FName Job)
+{
+	if (Villager.Job != Job)
+	{
+		Villager.Job = Job;
+		Villager.WorkTarget = nullptr;
+		Villager.DropOffTarget = nullptr;
+		Villager.ClearCarried();
+	}
+}
+
+// The way of an order: player drags avatar onto an actor > BPI_Villager.Action on the avatar > CommandTo > here > the job and
+// the target are written to the entity > its StateTree is told to choose again. The actor's first tag names the job, as
+// in the original game ("Wood" on a tree, "Build" on a building site).
+void UCropoutVillagerSubsystem::CommandVillager(ACropoutVillagerAvatar* Avatar, AActor* Target)
+{
+	const FMassEntityManager* EntityManager = GetEntityManager();
+	if (!Avatar || !Target || Target->Tags.IsEmpty() || !EntityManager || !EntityManager->IsEntityActive(Avatar->GetEntity()))
+	{
+		return;
+	}
+	const FName Job = Target->Tags[0];
+	if (!IsValidJob(Job))
+	{
+		return;
+	}
+
+	FCropoutVillagerFragment& Villager = FMassEntityView(*EntityManager, Avatar->GetEntity()).GetFragmentData<FCropoutVillagerFragment>();
+	ApplyJob(Villager, Job);
+	// Only a preference: Cropout Find Nearest Actor tries this actor first, then falls back to the nearest one.
+	Villager.CommandTarget = Target;
+	NotifyJobChanged(Avatar->GetEntity());
+}
+
+// Two things are needed to interrupt a Mass StateTree:
+//   - an EVENT, which tells the tree why: the Root state has a transition for this tag, with high priority
+//   - a SIGNAL, which tells Mass that this entity's tree has to be ticked. Mass trees do not tick every frame (see
+//     CropoutVillagerTasks.h). Without the signal the event would wait until the villager wakes up for another reason.
+// The tree's runtime data lives in UMassStateTreeSubsystem. The entity only stores a handle to it.
+void UCropoutVillagerSubsystem::NotifyJobChanged(const FMassEntityHandle Entity) const
+{
+	UMassStateTreeSubsystem* StateTrees = UWorld::GetSubsystem<UMassStateTreeSubsystem>(GetWorld());
+	UMassSignalSubsystem* Signals = UWorld::GetSubsystem<UMassSignalSubsystem>(GetWorld());
+	const FMassStateTreeInstanceFragment* Instance = FMassEntityView(*GetEntityManager(), Entity).GetFragmentDataPtr<FMassStateTreeInstanceFragment>();
+	if (!StateTrees || !Signals || !Instance)
+	{
+		return;
+	}
+	if (FStateTreeInstanceData* InstanceData = StateTrees->GetInstanceData(Instance->InstanceHandle))
+	{
+		InstanceData->GetMutableEventQueue().SendEvent(StateTrees, CropoutTags::Villager_JobChanged);
+		Signals->SignalEntity(UE::Mass::Signals::NewStateTreeTaskRequired, Entity);
+	}
+}
+
+TArray<FCropoutVillagerRecord> UCropoutVillagerSubsystem::GetVillagerRecords() const
+{
+	TArray<FCropoutVillagerRecord> Records;
+	if (const FMassEntityManager* EntityManager = GetEntityManager())
+	{
+		for (const FMassEntityHandle Entity : Villagers)
+		{
+			// Few villagers and only when saving, so single views are fine here instead of a query.
+			if (EntityManager->IsEntityActive(Entity))
+			{
+				const FMassEntityView View(*EntityManager, Entity);
+				FCropoutVillagerRecord& Record = Records.AddDefaulted_GetRef();
+				Record.Location = View.GetFragmentData<FTransformFragment>().GetTransform().GetLocation();
+				Record.Job = View.GetFragmentData<FCropoutVillagerFragment>().Job;
+			}
+		}
+	}
+	// Villagers waiting for the next tick must not be lost by a save in between.
+	Records.Append(PendingSpawns);
+	return Records;
+}
+
+int32 UCropoutVillagerSubsystem::GetVillagerCount() const
+{
+	return Villagers.Num() + PendingSpawns.Num();
+}
