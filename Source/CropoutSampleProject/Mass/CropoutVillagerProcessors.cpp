@@ -3,6 +3,7 @@
 #include "GameFramework/GameModeBase.h"
 #include "Mass/CropoutBlueprintBridge.h"
 #include "Mass/CropoutMassTypes.h"
+#include "Mass/CropoutInstancedAnimation.h"
 #include "Mass/CropoutVillagerAvatar.h"
 #include "Mass/EntityFragments.h"
 #include "MassActorSubsystem.h"
@@ -91,6 +92,8 @@ void UCropoutVillagerAvatarSyncProcessor::ConfigureQueries(const TSharedRef<FMas
 	AvatarQuery.AddRequirement<FMassMoveTargetFragment>(EMassFragmentAccess::ReadOnly);
 	AvatarQuery.AddRequirement<FCropoutVillagerFragment>(EMassFragmentAccess::ReadOnly);
 	AvatarQuery.AddRequirement<FCropoutVillagerVisualFragment>(EMassFragmentAccess::ReadOnly);
+	// Optional: without the animation trait avatars still move, they just do not animate.
+	AvatarQuery.AddConstSharedRequirement<FCropoutInstancedLooks>(EMassFragmentPresence::Optional);
 }
 
 void UCropoutVillagerAvatarSyncProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
@@ -104,6 +107,7 @@ void UCropoutVillagerAvatarSyncProcessor::Execute(FMassEntityManager& EntityMana
 		const TConstArrayView<FMassMoveTargetFragment> MoveTargets = ChunkContext.GetFragmentView<FMassMoveTargetFragment>();
 		const TConstArrayView<FCropoutVillagerFragment> Villagers = ChunkContext.GetFragmentView<FCropoutVillagerFragment>();
 		const TConstArrayView<FCropoutVillagerVisualFragment> Visuals = ChunkContext.GetFragmentView<FCropoutVillagerVisualFragment>();
+		const FCropoutInstancedLooks* Looks = ChunkContext.GetConstSharedFragmentPtr<FCropoutInstancedLooks>();
 
 		for (FMassExecutionContext::FEntityIterator It = ChunkContext.CreateEntityIterator(); It; ++It)
 		{
@@ -113,7 +117,10 @@ void UCropoutVillagerAvatarSyncProcessor::Execute(FMassEntityManager& EntityMana
 				// Standing agents still get small steering corrections, which must not start the walk animation.
 				const bool bMoving = MoveTargets[It].GetCurrentAction() == EMassMovementAction::Move;
 				const float Speed = bMoving ? static_cast<float>(Velocities[It].Value.Size2D()) : 0.f;
-				Avatar->SyncFromEntity(ChunkContext.GetEntity(It), Transforms[It].GetTransform(), Speed, Villagers[It], Visuals[It]);
+				UAnimSequence* Clip = Looks
+					? Looks->SelectClip(Looks->FindJob(Villagers[It].Job), Villagers[It], Visuals[It].Action, bMoving).Sequence.Get()
+					: nullptr;
+				Avatar->SyncFromEntity(ChunkContext.GetEntity(It), Transforms[It].GetTransform(), Speed, Villagers[It], Visuals[It], Clip);
 			}
 		}
 	});

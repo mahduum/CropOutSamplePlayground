@@ -170,6 +170,12 @@ void UCropoutVillagerSubsystem::ApplyJob(FCropoutVillagerFragment& Villager, con
 // The way of an order: player drags avatar onto an actor > BPI_Villager.Action on the avatar > CommandTo > here > the job and
 // the target are written to the entity > its StateTree is told to choose again. The actor's first tag names the job, as
 // in the original game ("Wood" on a tree, "Build" on a building site).
+void UCropoutVillagerSubsystem::SetSelectedVillager(AActor* Avatar)
+{
+	const ACropoutVillagerAvatar* Villager = Cast<ACropoutVillagerAvatar>(Avatar);
+	SelectedVillager = Villager ? Villager->GetEntity() : FMassEntityHandle();
+}
+
 void UCropoutVillagerSubsystem::CommandVillager(ACropoutVillagerAvatar* Avatar, AActor* Target)
 {
 	const FMassEntityManager* EntityManager = GetEntityManager();

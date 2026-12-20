@@ -64,6 +64,21 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Cropout|Villager")
 	int32 GetVillagerCount() const;
 
+	/** Where the player points. Villagers near it are shown as avatars, so that they can be selected at any distance. */
+	UFUNCTION(BlueprintCallable, Category = "Cropout|Villager")
+	void SetCursorLocation(FVector Location) { CursorLocation = Location; }
+
+	const TOptional<FVector>& GetCursorLocation() const { return CursorLocation; }
+
+	/**
+	 * The villager the player is giving an order to, null for none. It keeps its avatar until the order is given: avatars are
+	 * pooled, so the player's reference could otherwise end up on another villager while the cursor moves to the target.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Cropout|Villager")
+	void SetSelectedVillager(AActor* Avatar);
+
+	FMassEntityHandle GetSelectedVillager() const { return SelectedVillager; }
+
 	bool IsValidJob(FName Job) const;
 
 	/** Changes the job data only: a new job drops the carried load and the old targets. */
@@ -82,6 +97,9 @@ private:
 
 	/** Makes the villager's StateTree select again from the root. */
 	void NotifyJobChanged(FMassEntityHandle Entity) const;
+
+	TOptional<FVector> CursorLocation;
+	FMassEntityHandle SelectedVillager;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMassEntityConfigAsset> VillagerConfig;

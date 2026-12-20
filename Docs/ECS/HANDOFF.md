@@ -1,5 +1,22 @@
 # Hand-off: Cropout on Mass Entity
 
+## Status, 2026-12-20 (read first; newer than the rest of this file)
+
+All three stages are implemented. Stages 1 and 2 are committed (`fdd6605`), stage 3 is in the working tree, unstaged.
+Read `Conversion-Step-By-Step.md` for what was done, how to set the distances, the measurements, what was not tested and known limits.
+
+Possible next steps:
+- Test a packaged build and listen to the sounds.
+- Remove the unused assets (`BP_Villager`, both `ABP_Villager*`, Behavior Trees) after clearing `DT_Jobs` and `BP_GM.Villager_Ref`.
+- Hair and hats of avatars: from their small animation Blueprints to UAF or a leader pose.
+- Trees, stones and crops as Instanced Actors.
+
+Local test scripts, not in git (`Saved/Analysis/`): `stage3_test.py`, `stage3_uaf_test.py` (`uaf_look`, `motion`, `effects`, `phase2`),
+`stage3_drag_test.py`, `farm_build_test.py`, `smoke_switch.py` (run it first after any change to the avatar), `bench_villagers.py`, `bench_crowd.py`, `csv_summary.py`. Run them through `in_pie`, which is in `stage3_test.py`.
+PIE overwrites `Saved/SaveGames/SAVE.sav`; backup: `Saved/Analysis/SaveGamesBackup/SAVE_before_stage3.sav`.
+
+---
+
 Written 2026-12-19, branch `cropout-ecs`, UE 5.9.0 (`X:\Unreal_Installs\UE_5.9`). Design record: `Cropout-ECS-Plan.md`.
 
 ## The brief

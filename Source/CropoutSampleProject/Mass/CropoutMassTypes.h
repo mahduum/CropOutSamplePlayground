@@ -7,7 +7,8 @@
 //
 //   DATA       fragments - plain structs, defined in this file and by the engine (transform, velocity, path, ...)
 //   BEHAVIOUR  processors - run every frame over all entities that have certain fragments, and a StateTree for decisions
-//   LOOKS      an avatar actor that only copies what the entity does, and that Mass may create or remove at any time
+//   LOOKS      far away an instance of a static mesh, near the cursor an avatar actor. Both only copy what the entity does,
+//              and Mass may swap them at any time
 //
 // Entities with the same set of fragments and tags form an ARCHETYPE. Mass stores an archetype in fixed-size memory
 // CHUNKS, where all values of one fragment lie next to each other. Processors walk through these arrays instead of
@@ -23,14 +24,15 @@
 //   2. CropoutVillagerSubsystem      spawns the entity; also the API for Blueprints (orders, saving)
 //   3. CropoutVillagerTasks          what it decides and does (nodes of the StateTree asset ST_VillagerMass)
 //   4. CropoutVillagerProcessors     hunger, and copying the entity to its avatar
-//   5. CropoutVillagerVisualization  decides when an avatar exists
-//   6. CropoutVillagerAvatar         the actor you see
+//   5. CropoutVillagerVisualization  decides when a villager is an avatar and when an instance
+//   6. CropoutVillagerAvatar         the actor you see up close, animated by UAF
+//   7. CropoutInstancedAnimation     the instances, animated by textures (AnimToTexture); also sounds and effects of all
 // CropoutBlueprintBridge calls the gameplay that is still in Blueprint; CropoutMassSettings holds the project settings.
 // Reading the files in this order works well.
 //
 // One frame, in the order of the processor groups (engine processors in brackets):
 //   [LOD collector] > [LOD] > StateTree, hunger > [path follow] > [steering] > [apply forces] > [movement, orientation]
-//   > [height] > avatar sync. Avatars are created and removed somewhere after [LOD].
+//   > [height] > avatar sync. Avatars are created and removed somewhere after [LOD]; the instances follow after that.
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
@@ -196,6 +198,14 @@ struct FCropoutVillagerParameters : public FMassConstSharedFragment
 	/** Index in E_ResourceType of the resource that is eaten (0 = none, 1 = Food). */
 	UPROPERTY(EditAnywhere, Category = "Cropout|Hunger")
 	uint8 FoodResource = 1;
+
+	/**
+	 * Villagers this close to the player's cursor always get an avatar, whatever their level of detail: only an actor can be
+	 * selected with the mouse. Keep it larger than the cursor's collision sphere (120 cm), or an avatar appears too late
+	 * to be hovered. Every villager inside costs an actor. 0 disables it.
+	 */
+	UPROPERTY(EditAnywhere, Category = "Cropout|Interaction", meta = (ClampMin = "0", Units = "cm"))
+	float InteractionRadius = 300.f;
 
 	/** Size used for NavMesh queries. Match the agent in Project Settings > Navigation System (Main: 50 x 144). */
 	UPROPERTY(EditAnywhere, Category = "Cropout|Navigation", meta = (ClampMin = "1", Units = "cm"))

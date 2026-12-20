@@ -18,8 +18,8 @@
 //~ no error is logged. Every kind of agent derives its own set, switches it on and limits it to its tag. That way
 //~ villagers and, say, animals can have different settings. MassCrowd in the engine does the same for its pedestrians.
 //~
-//~ These classes are also the place to start for cheaper far-away villagers (animated instances instead of actors): that
-//~ is another representation for a level in step 3; the simulation does not change.
+//~ A level can also list "Static Mesh Instance": then there is no actor and CropoutInstancedAnimation animates the
+//~ instance. Distances and representation per level are set per entity type, on the same trait.
 
 /** Distance and visibility of villagers for the viewers. */
 UCLASS()
@@ -45,6 +45,11 @@ public:
 
 protected:
 	virtual void ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager) override;
+	virtual void Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context) override;
+
+private:
+	/** Raises villagers near the cursor to the High level. */
+	FMassEntityQuery CursorQuery;
 };
 
 /** Spawns and releases the avatars of villagers. */

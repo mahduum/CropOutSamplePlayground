@@ -3,7 +3,8 @@
 Branch `cropout-ecs`, UE 5.9. Goal: move Cropout's simulation onto Mass (Unreal's ECS) wherever it is a
 good fit, in stages. This file is the design record; update it as stages land.
 
-**Status:** stages 1 and 2 are implemented and tested in PIE. Stage 3 has not started.
+**Status:** all three stages are implemented and tested in PIE; stage 3 is not committed yet. How it was done, step by step, with
+measurements and open points: `Conversion-Step-By-Step.md`.
 
 ## What Cropout's villagers did before (analysed from the assets)
 
@@ -82,17 +83,24 @@ drop-offs go to the nearest town center tagged `All Resources`.
 ## Assets and settings
 
 - `Content/Blueprint/Villagers/Mass/`: `DA_VillagerEntityConfig` (speed, hunger, view distances), `ST_VillagerMass`.
-- `BP_VillagerAvatar` (from `BP_Villager`) and `ABP_VillagerAvatar` (from `ABP_Villager`).
+- `BP_VillagerAvatar` (from `BP_Villager`). `ABP_VillagerAvatar` was replaced by UAF in stage 3 and is unused.
 - Project Settings > Game > Cropout Mass: the entity config and the job table.
 - `BP_Villager`, `ABP_Villager`, the Behavior Trees, their tasks and EQS queries no longer drive the game. They are
   kept for comparison. `DT_Jobs` and `BP_GM.Villager_Ref` still reference them, so clean those up before deleting.
 
-## Stage 3 (report back first): animation
+## Stage 3: animation
 
-Replace avatar actors at distance with AnimToTexture vertex-animated instances (the project already has
-`DA_VillagerAnimToTexture` and `VAT_SKM_Villager_*`), via Mass representation LODs (and the 5.9
-`MassCharacters` plugin where it fits); consider UAF (`UAFMass`) for close-up characters. Skills for
-AnimToTexture, MassCharacters and UAFMass are written before that work.
+- `DA_VillagerEntityConfig` decides per level of detail how a villager is drawn: High = avatar actor, Medium and Low = static mesh
+  instance, Off = nothing. Distances and maximum counts are per entity type.
+- **Avatar:** a `UUAFComponent` runs `S_Villager` > `AG_Villager` (one Blend Stack). The sync processor passes it the clip through the
+  Input variables of `SV_Villager`. Avatars are pooled; the animation system ends while an avatar waits in the pool.
+- **Instance:** AnimToTexture in Bone mode. `UCropoutInstancedAnimationTrait` holds the bake, the clips and the outfits; its processor
+  writes the per-instance data and runs between the representation processor and `UMassUpdateISMProcessor`.
+- **One clip selection:** `FCropoutInstancedLooks::SelectClip` serves both.
+- **Sounds and effects** come from the notifies of the sequences and are played by the processor, for avatars and instances. Notifies are
+  switched off in `AG_Villager`, otherwise avatars would play them twice.
+- **Picking:** instances have no collision. Villagers within `InteractionRadius` of the cursor, and the selected one, are always High.
+- Not used: `UAFMass` (does not write poses to meshes in 5.9), `MassCharacters` and skinned mesh instances.
 
 ## Optional later stage
 

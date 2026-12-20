@@ -32,7 +32,16 @@ public class CropoutSampleProject : ModuleRules
 			"MassMovement", "MassNavigation", "MassNavMeshNavigation", "MassLOD", "MassRepresentation",
 
 			// Villager behaviour: StateTree tasks running on entities. MassAIBehavior connects StateTree with Mass.
-			"StateTreeModule", "MassAIBehavior"
+			"StateTreeModule", "MassAIBehavior",
+
+			// Animation baked into textures, for far-away villagers
+			"AnimToTexture",
+
+			// Unreal Animation Framework: animates the avatars of close villagers, instead of an animation Blueprint
+			"UAF",
+
+			// The notify class that spawns Niagara effects: read from the animations of villagers
+			"NiagaraAnimNotifies"
 		});
 
 		// Uncomment if you are using Slate UI

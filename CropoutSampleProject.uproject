@@ -193,6 +193,14 @@
 			"Enabled": true
 		},
 		{
+			"Name": "UAF",
+			"Enabled": true
+		},
+		{
+			"Name": "UAFAnimGraph",
+			"Enabled": true
+		},
+		{
 			"Name": "UAFAnimGen",
 			"Enabled": true
 		},
