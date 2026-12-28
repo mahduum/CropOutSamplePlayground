@@ -37,6 +37,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "Mass/EntityElementTypes.h"
+#include "Mass/EntityHandle.h"
 #include "NativeGameplayTags.h"
 #include "CropoutMassTypes.generated.h"
 
@@ -70,6 +71,33 @@ enum class ECropoutVillagerAction : uint8
 };
 
 /**
+ * Something a villager works at or delivers to: an interactable ENTITY (trees, crops, buildings, bridge pieces) or an
+ * ACTOR (the town center, which is still an actor).
+ *
+ * Neither reference keeps its target alive, and both notice when it is gone: the weak pointer becomes null when the actor
+ * is destroyed, and an entity handle carries a serial number, so a removed tree is never mistaken for a new entity that
+ * reuses its index. Ask UCropoutWorldSubsystem whether an entity still exists before using it.
+ */
+USTRUCT()
+struct FCropoutTargetRef
+{
+	GENERATED_BODY()
+
+	UPROPERTY(VisibleAnywhere, Category = "Cropout")
+	FMassEntityHandle Entity;
+
+	UPROPERTY(VisibleAnywhere, Category = "Cropout")
+	TWeakObjectPtr<AActor> Actor;
+
+	static FCropoutTargetRef FromEntity(const FMassEntityHandle InEntity) { FCropoutTargetRef Ref; Ref.Entity = InEntity; return Ref; }
+	static FCropoutTargetRef FromActor(AActor* InActor) { FCropoutTargetRef Ref; Ref.Actor = InActor; return Ref; }
+
+	bool IsEntity() const { return Entity.IsSet(); }
+	AActor* GetActor() const { return Actor.Get(); }
+	void Reset() { *this = FCropoutTargetRef(); }
+};
+
+/**
  * Marks an entity as a villager. A tag has no members and costs no memory per entity: it is part of the archetype, so
  * "all entities with this tag" is answered per chunk, without looking at single entities.
  */
@@ -92,17 +120,15 @@ struct FCropoutVillagerFragment : public FMassFragment
 	UPROPERTY(VisibleAnywhere, Category = "Cropout")
 	FName Job;
 
-	//~ Entities are not UObjects and nothing updates their pointers when an actor is destroyed. Weak pointers become null by
-	//~ themselves, so a tree that was cut down by someone else is simply "no target". Always check the result of Get().
-	/** Actor the player sent the villager to. Used once by the next target search. */
+	/** What the player sent the villager to. Used once by the next target search. */
 	UPROPERTY(VisibleAnywhere, Category = "Cropout")
-	TWeakObjectPtr<AActor> CommandTarget;
+	FCropoutTargetRef CommandTarget;
 
 	UPROPERTY(VisibleAnywhere, Category = "Cropout")
-	TWeakObjectPtr<AActor> WorkTarget;
+	FCropoutTargetRef WorkTarget;
 
 	UPROPERTY(VisibleAnywhere, Category = "Cropout")
-	TWeakObjectPtr<AActor> DropOffTarget;
+	FCropoutTargetRef DropOffTarget;
 
 	//~ E_ResourceType is a Blueprint enum, which C++ cannot name. Its values are stored as plain numbers.
 	/** E_ResourceType value. Only meaningful while CarriedQuantity > 0. */
@@ -116,14 +142,14 @@ struct FCropoutVillagerFragment : public FMassFragment
 	UPROPERTY(VisibleAnywhere, Category = "Cropout")
 	float TimeToNextMeal = 0.f;
 
-	AActor* GetTarget(const ECropoutVillagerTarget Slot) const
+	const FCropoutTargetRef& GetTarget(const ECropoutVillagerTarget Slot) const
 	{
-		return Slot == ECropoutVillagerTarget::Work ? WorkTarget.Get() : DropOffTarget.Get();
+		return Slot == ECropoutVillagerTarget::Work ? WorkTarget : DropOffTarget;
 	}
 
-	void SetTarget(const ECropoutVillagerTarget Slot, AActor* Actor)
+	void SetTarget(const ECropoutVillagerTarget Slot, const FCropoutTargetRef& Target)
 	{
-		(Slot == ECropoutVillagerTarget::Work ? WorkTarget : DropOffTarget) = Actor;
+		(Slot == ECropoutVillagerTarget::Work ? WorkTarget : DropOffTarget) = Target;
 	}
 
 	void ClearCarried()

@@ -7,7 +7,9 @@
 #include "GameFramework/GameModeBase.h"
 #include "Mass/CropoutBlueprintBridge.h"
 #include "Mass/CropoutMassSettings.h"
+#include "Mass/CropoutNavigation.h"
 #include "Mass/CropoutVillagerSubsystem.h"
+#include "Mass/CropoutWorldSubsystem.h"
 #include "Mass/EntityFragments.h"
 #include "MassActorSubsystem.h"
 #include "MassCommonFragments.h"
@@ -29,36 +31,61 @@ namespace
 	/** Delay before a tree is woken after an instantly finished state. */
 	constexpr float FinishWakeDelay = 0.1f;
 
+	/** Footprint of a target: an interactable entity or an actor. */
+	struct FTargetShape
+	{
+		FVector Center = FVector::ZeroVector;
+		FVector2D HalfSize = FVector2D::ZeroVector;
+		float Yaw = 0.f;
+		/** Bridge pieces: may only be approached from this side (towards the finished part). */
+		TOptional<FVector> OnlyFrom;
+	};
+
+	bool GetShape(const UCropoutWorldSubsystem& World, const FCropoutTargetRef& Target, FTargetShape& Out)
+	{
+		if (Target.IsEntity())
+		{
+			FCropoutInteractableInfo Info;
+			if (!World.GetInfo(Target.Entity, Info))
+			{
+				return false;
+			}
+			Out.Center = Info.Location;
+			Out.HalfSize = Info.HalfSize;
+			Out.Yaw = Info.Yaw;
+			if (Info.bBridgeSegment)
+			{
+				Out.OnlyFrom = -Info.BridgeDirection;
+			}
+			return true;
+		}
+		const AActor* Actor = Target.GetActor();
+		if (!Actor)
+		{
+			return false;
+		}
+		FVector BoundsCenter, BoundsExtent;
+		Actor->GetActorBounds(false, BoundsCenter, BoundsExtent);
+		Out.Center = FVector(BoundsCenter.X, BoundsCenter.Y, Actor->GetActorLocation().Z);
+		Out.HalfSize = FVector2D(BoundsExtent);
+		return true;
+	}
+
 	/**
-	 * NavMesh queries for one villager. Path Follow walks to any point it is given, but fails if there is no path. The
-	 * finders ask for a path beforehand, so a villager picks another target instead of failing at one across the river.
+	 * NavMesh queries for one villager. Walk fails if there is no path, so the finders only pick points that can be reached:
+	 * a villager then picks another target instead of failing at one across the river. "Reachable" is answered by the NavMesh
+	 * regions of UCropoutWorldSubsystem, which costs a polygon lookup instead of a path search.
 	 */
 	struct FVillagerNav
 	{
-		FVillagerNav(UWorld* InWorld, const FVector& InLocation, const float Radius, const float Height)
-			: Location(InLocation)
+		FVillagerNav(UWorld* InWorld, const UCropoutWorldSubsystem& InRegions, const FVector& InLocation, const float Radius, const float Height)
+			: Regions(InRegions)
+			, Location(InLocation)
 			, Extent(GetDefault<UCropoutMassSettings>()->NavProjectionExtent)
 		{
 			System = FNavigationSystem::GetCurrent<UNavigationSystemV1>(InWorld);
-			// A level can have one NavMesh per agent size. Pick the one that Path Follow will use later: same radius and height.
+			// A level can have one NavMesh per agent size. Pick the one that the path request will use: same radius and height.
 			Data = System ? System->GetNavDataForProps(FNavAgentProperties(Radius, Height), Location) : nullptr;
-		}
-
-		bool ProjectReachable(const FVector& Point, FVector& OutPoint) const
-		{
-			FNavLocation Projected;
-			if (!Data || !System->ProjectPointToNavigation(Point, Projected, Extent, Data))
-			{
-				return false;
-			}
-			// A partial path ends at the closest reachable point instead of the target. For us that means "not reachable".
-			const FPathFindingResult Result = System->FindPathSync(FPathFindingQuery(nullptr, *Data, Location, Projected.Location));
-			if (!Result.IsSuccessful() || !Result.Path.IsValid() || Result.Path->IsPartial())
-			{
-				return false;
-			}
-			OutPoint = Projected.Location;
-			return true;
 		}
 
 		bool Project(const FVector& Point, FVector& OutPoint) const
@@ -72,36 +99,37 @@ namespace
 			return true;
 		}
 
-		/** Reachable point at the side of Target that is closest to the villager. */
-		bool FindApproach(const AActor& Target, const FCropoutApproachSettings& Settings, FVector& OutPoint) const
+		bool ProjectReachable(const FVector& Point, FVector& OutPoint) const
 		{
-			// The actor itself usually blocks the NavMesh, so there is no path to its center. Try points around it.
-			FVector Center = Target.GetActorLocation();
-			FVector BoundsExtent = FVector::ZeroVector;
-			if (Settings.bFromBounds)
-			{
-				FVector BoundsCenter;
-				Target.GetActorBounds(false, BoundsCenter, BoundsExtent);
-				Center = FVector(BoundsCenter.X, BoundsCenter.Y, Center.Z);
-			}
+			return Project(Point, OutPoint) && Regions.AreConnected(Location, OutPoint);
+		}
 
-			const FVector ToVillager = (Location - Center).GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
-			const int32 NumDirections = FMath::Max(1, Settings.NumDirections);
+		/** Reachable point at the side of the target that is closest to the villager. */
+		bool FindApproach(const FTargetShape& Target, const FCropoutApproachSettings& Settings, FVector& OutPoint) const
+		{
+			// The target itself usually blocks the NavMesh, so there is no path to its center. Try points around it.
+			const FVector FirstDirection = Target.OnlyFrom.IsSet() ? Target.OnlyFrom.GetValue()
+				: (Location - Target.Center).GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+			// A bridge piece is approached from the finished part only, a little to the left or right at most.
+			const int32 NumDirections = Target.OnlyFrom.IsSet() ? 3 : FMath::Max(1, Settings.NumDirections);
+			const double AngleStep = Target.OnlyFrom.IsSet() ? 25.0 : 360.0 / NumDirections;
+			const FQuat ToLocal = FQuat(FVector::UpVector, -FMath::DegreesToRadians(Target.Yaw));
 			for (int32 Index = 0; Index < NumDirections; ++Index)
 			{
-				// 0, +1, -1, +2, -2, ... steps away from the villager's side
+				// 0, +1, -1, +2, -2, ... steps away from the first direction
 				const int32 Step = (Index % 2 ? 1 : -1) * ((Index + 1) / 2);
-				const FVector Direction = ToVillager.RotateAngleAxis(360.0 * Step / NumDirections, FVector::UpVector);
+				const FVector Direction = FirstDirection.RotateAngleAxis(AngleStep * Step, FVector::UpVector);
 
 				double Edge = 0.0;
-				if (Settings.bFromBounds)
+				if (Settings.bFromBounds || Target.OnlyFrom.IsSet())
 				{
-					// Distance from the center to the edge of the bounding box in this direction: the nearer one of its two sides.
-					const double EdgeX = FMath::IsNearlyZero(Direction.X) ? UE_BIG_NUMBER : BoundsExtent.X / FMath::Abs(Direction.X);
-					const double EdgeY = FMath::IsNearlyZero(Direction.Y) ? UE_BIG_NUMBER : BoundsExtent.Y / FMath::Abs(Direction.Y);
+					// Distance from the center to the edge of the (rotated) footprint in this direction: the nearer of its two sides.
+					const FVector Local = ToLocal.RotateVector(Direction);
+					const double EdgeX = FMath::IsNearlyZero(Local.X) ? UE_BIG_NUMBER : Target.HalfSize.X / FMath::Abs(Local.X);
+					const double EdgeY = FMath::IsNearlyZero(Local.Y) ? UE_BIG_NUMBER : Target.HalfSize.Y / FMath::Abs(Local.Y);
 					Edge = FMath::Min(EdgeX, EdgeY);
 				}
-				if (ProjectReachable(Center + Direction * (Edge + Settings.Distance), OutPoint))
+				if (ProjectReachable(Target.Center + Direction * (Edge + Settings.Distance), OutPoint))
 				{
 					return true;
 				}
@@ -109,9 +137,8 @@ namespace
 			return false;
 		}
 
-		const UNavigationSystemV1* GetSystem() const { return System; }
-
 	private:
+		const UCropoutWorldSubsystem& Regions;
 		UNavigationSystemV1* System = nullptr;
 		const ANavigationData* Data = nullptr;
 		FVector Location;
@@ -180,6 +207,8 @@ bool FCropoutVillagerTaskBase::Link(FStateTreeLinker& Linker)
 	Linker.LinkExternalData(MovementParamsHandle);
 	Linker.LinkExternalData(SignalSubsystemHandle);
 	Linker.LinkExternalData(VillagerSubsystemHandle);
+	Linker.LinkExternalData(WorldSubsystemHandle);
+	Linker.LinkExternalData(PathRequestHandle);
 	return true;
 }
 
@@ -194,12 +223,11 @@ void FCropoutVillagerTaskBase::GetDependencies(UE::MassBehavior::FStateTreeDepen
 	Builder.AddReadOnly(AgentHeightHandle);
 	Builder.AddReadWrite(MoveTargetHandle);
 	Builder.AddReadWrite(ShortPathHandle);
-	// We never use this one. NavMesh Path Follow in the same tree writes it, but in 5.9 the engine's NavMesh tasks declare
-	// nothing themselves, so we do it for them (also for the move target and the short path).
-	Builder.AddReadWrite<FMassNavMeshCachedPathFragment>();
 	Builder.AddReadOnly(MovementParamsHandle);
 	Builder.AddReadWrite(SignalSubsystemHandle);
 	Builder.AddReadWrite(VillagerSubsystemHandle);
+	Builder.AddReadWrite(WorldSubsystemHandle);
+	Builder.AddReadWrite(PathRequestHandle);
 }
 
 void FCropoutVillagerTaskBase::WakeAfter(FStateTreeExecutionContext& Context, const float Delay) const
@@ -242,25 +270,27 @@ void FCropoutVillagerTaskBase::Stand(FStateTreeExecutionContext& Context, const 
 		Context.GetExternalData(MovementParamsHandle).DefaultDesiredSpeed, MoveTarget, Context.GetExternalData(ShortPathHandle));
 }
 
-void FCropoutVillagerTaskBase::SetDestination(FStateTreeExecutionContext& Context, const FVector& Destination, FMassTargetLocation& OutTarget) const
+void FCropoutVillagerTaskBase::SetDestination(FStateTreeExecutionContext& Context, const FVector& Destination) const
 {
-	OutTarget.EndOfPathPosition = Destination;
-	OutTarget.EndOfPathIntent = EMassMovementAction::Stand;
+	// Only written down. Cropout Walk turns it into a request, the path request processor into a path.
+	FCropoutPathRequestFragment& Request = Context.GetExternalData(PathRequestHandle);
+	Request.Destination = Destination;
+	Request.bHasDestination = true;
+}
 
-	// Special case "already there". For a path with a single point the engine's Path Follow starts no move, and as nothing
-	// moves, nothing signals the end: the villager would stand in its Walk state forever. Two steps solve it. Path Follow
-	// succeeds when the short path is done, and an empty path counts as done, so clear it. Then make sure the tree is ticked,
-	// so that Path Follow gets to check it. For a real path this reset does no harm, Path Follow fills it again right after.
-	Context.GetExternalData(ShortPathHandle).Reset();
-	const FVector Location = Context.GetExternalData(TransformHandle).GetTransform().GetLocation();
-	if (FVector::Dist2D(Location, Destination) < Context.GetExternalData(AgentRadiusHandle).Radius)
+bool FCropoutVillagerTaskBase::GetTargetLocation(FStateTreeExecutionContext& Context, const FCropoutTargetRef& Target, FVector& OutLocation) const
+{
+	FTargetShape Shape;
+	if (!GetShape(Context.GetExternalData(WorldSubsystemHandle), Target, Shape))
 	{
-		WakeAfter(Context, FinishWakeDelay);
+		return false;
 	}
+	OutLocation = Shape.Center;
+	return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Find nearest actor
+// Find nearest target
 // ---------------------------------------------------------------------------------------------------------------------
 
 FCropoutFindNearestActorTask::FCropoutFindNearestActorTask()
@@ -273,8 +303,9 @@ EStateTreeRunStatus FCropoutFindNearestActorTask::EnterState(FStateTreeExecution
 {
 	const FInstanceDataType& Data = Context.GetInstanceData(*this);
 	FCropoutVillagerFragment& Villager = Context.GetExternalData(VillagerHandle);
+	const UCropoutWorldSubsystem& World = Context.GetExternalData(WorldSubsystemHandle);
 	const FVector Location = Context.GetExternalData(TransformHandle).GetTransform().GetLocation();
-	const FVillagerNav Nav(Context.GetWorld(), Location, Context.GetExternalData(AgentRadiusHandle).Radius, Context.GetExternalData(AgentHeightHandle).Height);
+	const FVillagerNav Nav(Context.GetWorld(), World, Location, Context.GetExternalData(AgentRadiusHandle).Radius, Context.GetExternalData(AgentHeightHandle).Height);
 
 	TArray<FName, TInlineAllocator<4>> Tags;
 	if (Data.bUseJobAsTag)
@@ -286,23 +317,40 @@ EStateTreeRunStatus FCropoutFindNearestActorTask::EnterState(FStateTreeExecution
 		Tags.Append(Data.Tags);
 	}
 
+	// Entities are selected by their archetype (kind tag) and the grids of their type and state; actors by their class.
+	const ECropoutInteractableKindFlags Kinds = static_cast<ECropoutInteractableKindFlags>(Data.Kinds);
+
 	FVector Point;
-	// 1. The actor the player pointed at. Used once: afterwards the villager goes on with the nearest ones.
+	FTargetShape Shape;
+	// 1. What the player pointed at. Used once: afterwards the villager goes on with the nearest ones.
 	if (Data.bPreferCommandTarget)
 	{
-		AActor* Commanded = Villager.CommandTarget.Get();
-		Villager.CommandTarget = nullptr;
-		const bool bMatches = Commanded && Data.ActorClass && Commanded->IsA(Data.ActorClass)
-			&& (Tags.IsEmpty() || Tags.ContainsByPredicate([Commanded](const FName Tag) { return Commanded->ActorHasTag(Tag); }));
-		if (bMatches && Nav.FindApproach(*Commanded, Data.Approach, Point))
+		const FCropoutTargetRef Commanded = Villager.CommandTarget;
+		Villager.CommandTarget.Reset();
+		bool bMatches = false;
+		if (Commanded.IsEntity())
+		{
+			bMatches = World.IsOfKind(Commanded.Entity, Kinds)
+				&& (Tags.IsEmpty() || Tags.ContainsByPredicate([&World, &Commanded](const FName Tag) { return World.HasLabel(Commanded.Entity, Tag); }));
+		}
+		else if (AActor* Actor = Commanded.GetActor())
+		{
+			bMatches = Data.ActorClass && Actor->IsA(Data.ActorClass)
+				&& (Tags.IsEmpty() || Tags.ContainsByPredicate([Actor](const FName Tag) { return Actor->ActorHasTag(Tag); }));
+		}
+		if (bMatches && GetShape(World, Commanded, Shape) && Nav.FindApproach(Shape, Data.Approach, Point))
 		{
 			Villager.SetTarget(Data.Slot, Commanded);
 			return EStateTreeRunStatus::Running;
 		}
 	}
 
-	// 2. All candidates, nearest first. Going through all actors of a class is fine for something that happens every few
-	// seconds per villager. With thousands of villagers this is the first thing to replace with a spatial lookup.
+	// 2. Candidates per tag, nearest first: entities from the spatial grid, and actors of the class (few: the town center).
+	// The order of the tags is a priority: farmers look for any crop to harvest before one that only needs care.
+	if (Tags.IsEmpty())
+	{
+		Tags.Add(NAME_None); // anything
+	}
 	TArray<AActor*> Actors;
 	if (Data.ActorClass)
 	{
@@ -311,40 +359,42 @@ EStateTreeRunStatus FCropoutFindNearestActorTask::EnterState(FStateTreeExecution
 			Actors.Add(*It);
 		}
 	}
-	Actors.Sort([&Location](const AActor& A, const AActor& B)
-	{
-		return FVector::DistSquared2D(A.GetActorLocation(), Location) < FVector::DistSquared2D(B.GetActorLocation(), Location);
-	});
-
-	// 3. The first reachable one. A path query is expensive, so it comes last and stops at the first success. The order of the
-	// tags is a priority: farmers look for any crop to harvest before one that only needs care.
-	if (Tags.IsEmpty())
-	{
-		Tags.Add(NAME_None); // any actor
-	}
+	TArray<FMassEntityHandle> Entities;
+	TArray<TPair<double, FCropoutTargetRef>> Candidates;
 	for (const FName Tag : Tags)
 	{
-		int32 PathTests = 0;
+		Candidates.Reset();
+		World.FindNearest(Location, Kinds, Tag, Data.MaxPathTests, Entities);
+		for (const FMassEntityHandle Entity : Entities)
+		{
+			FCropoutInteractableInfo Info;
+			if (World.GetInfo(Entity, Info))
+			{
+				Candidates.Emplace(FVector::DistSquared2D(Info.Location, Location), FCropoutTargetRef::FromEntity(Entity));
+			}
+		}
 		for (AActor* Actor : Actors)
 		{
-			if (!Tag.IsNone() && !Actor->ActorHasTag(Tag))
+			if (Tag.IsNone() || Actor->ActorHasTag(Tag))
 			{
-				continue;
+				Candidates.Emplace(FVector::DistSquared2D(Actor->GetActorLocation(), Location), FCropoutTargetRef::FromActor(Actor));
 			}
-			if (Nav.FindApproach(*Actor, Data.Approach, Point))
+		}
+		Candidates.Sort([](const TPair<double, FCropoutTargetRef>& A, const TPair<double, FCropoutTargetRef>& B) { return A.Key < B.Key; });
+
+		// 3. The first reachable one.
+		for (int32 Index = 0; Index < Candidates.Num() && Index < Data.MaxPathTests; ++Index)
+		{
+			if (GetShape(World, Candidates[Index].Value, Shape) && Nav.FindApproach(Shape, Data.Approach, Point))
 			{
-				Villager.SetTarget(Data.Slot, Actor);
+				Villager.SetTarget(Data.Slot, Candidates[Index].Value);
 				return EStateTreeRunStatus::Running;
-			}
-			if (++PathTests >= Data.MaxPathTests)
-			{
-				break;
 			}
 		}
 	}
 
 	// Failed: the transition of the state decides what that means. For Collect it is "no work left, back to Idle".
-	Villager.SetTarget(Data.Slot, nullptr);
+	Villager.SetTarget(Data.Slot, FCropoutTargetRef());
 	return Finish(Context, EStateTreeRunStatus::Failed);
 }
 
@@ -359,17 +409,18 @@ FCropoutFindApproachLocationTask::FCropoutFindApproachLocationTask()
 
 EStateTreeRunStatus FCropoutFindApproachLocationTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
-	FInstanceDataType& Data = Context.GetInstanceData(*this);
-	const AActor* Target = Context.GetExternalData(VillagerHandle).GetTarget(Data.Slot);
-	const FVillagerNav Nav(Context.GetWorld(), Context.GetExternalData(TransformHandle).GetTransform().GetLocation(),
+	const FInstanceDataType& Data = Context.GetInstanceData(*this);
+	const UCropoutWorldSubsystem& World = Context.GetExternalData(WorldSubsystemHandle);
+	const FVillagerNav Nav(Context.GetWorld(), World, Context.GetExternalData(TransformHandle).GetTransform().GetLocation(),
 		Context.GetExternalData(AgentRadiusHandle).Radius, Context.GetExternalData(AgentHeightHandle).Height);
 
 	FVector Point;
-	if (!Target || !Nav.FindApproach(*Target, Data.Approach, Point))
+	FTargetShape Shape;
+	if (!GetShape(World, Context.GetExternalData(VillagerHandle).GetTarget(Data.Slot), Shape) || !Nav.FindApproach(Shape, Data.Approach, Point))
 	{
 		return Finish(Context, EStateTreeRunStatus::Failed);
 	}
-	SetDestination(Context, Point, Data.TargetLocation);
+	SetDestination(Context, Point);
 	return EStateTreeRunStatus::Running;
 }
 
@@ -380,10 +431,11 @@ FCropoutFindWanderLocationTask::FCropoutFindWanderLocationTask()
 
 EStateTreeRunStatus FCropoutFindWanderLocationTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
-	FInstanceDataType& Data = Context.GetInstanceData(*this);
+	const FInstanceDataType& Data = Context.GetInstanceData(*this);
 	FTransformFragment& Transform = Context.GetExternalData(TransformHandle);
 	const FVector Location = Transform.GetTransform().GetLocation();
-	const FVillagerNav Nav(Context.GetWorld(), Location, Context.GetExternalData(AgentRadiusHandle).Radius, Context.GetExternalData(AgentHeightHandle).Height);
+	const FVillagerNav Nav(Context.GetWorld(), Context.GetExternalData(WorldSubsystemHandle), Location,
+		Context.GetExternalData(AgentRadiusHandle).Radius, Context.GetExternalData(AgentHeightHandle).Height);
 
 	// Around an actor and not around the villager, so that villagers stay near the town center and do not drift away.
 	const AActor* Around = nullptr;
@@ -414,11 +466,65 @@ EStateTreeRunStatus FCropoutFindWanderLocationTask::EnterState(FStateTreeExecuti
 		}
 		if (!Data.bTeleport && Nav.ProjectReachable(Candidate, Point))
 		{
-			SetDestination(Context, Point, Data.TargetLocation);
+			SetDestination(Context, Point);
 			return EStateTreeRunStatus::Running;
 		}
 	}
 	return Finish(Context, EStateTreeRunStatus::Failed);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Walk
+// ---------------------------------------------------------------------------------------------------------------------
+
+EStateTreeRunStatus FCropoutWalkTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+	FInstanceDataType& Data = Context.GetInstanceData(*this);
+	FCropoutPathRequestFragment& Request = Context.GetExternalData(PathRequestHandle);
+	if (!Request.bHasDestination)
+	{
+		return Finish(Context, EStateTreeRunStatus::Failed); // no finder before this task
+	}
+	// The destination is used once. A later Walk without a new finder fails instead of walking to an old point.
+	Request.bHasDestination = false;
+	Request.MovementStyle = Data.MovementStyle;
+	Request.SpeedScale = Data.SpeedScale;
+	Request.EndDistance = Data.EndDistanceThreshold;
+	Request.CorridorWidth = Data.CorridorWidth;
+	Request.OffsetFromBoundaries = Data.OffsetFromBoundaries;
+	Data.Serial = static_cast<uint16>(Request.Serial + 1);
+	Request.Request(Data.Serial);
+	// Nothing else: the path request processor answers in this frame or one of the next, and wakes the tree when it has to
+	// decide (no path, or already there). A villager on its way is woken by the end of the path.
+	return EStateTreeRunStatus::Running;
+}
+
+EStateTreeRunStatus FCropoutWalkTask::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
+{
+	const FInstanceDataType& Data = Context.GetInstanceData(*this);
+	const FCropoutPathRequestFragment& Request = Context.GetExternalData(PathRequestHandle);
+	if (Request.Serial != Data.Serial || Request.State == ECropoutPathState::Failed || Request.State == ECropoutPathState::None)
+	{
+		return Finish(Context, EStateTreeRunStatus::Failed);
+	}
+	if (Request.State == ECropoutPathState::Pending)
+	{
+		return EStateTreeRunStatus::Running;
+	}
+	// Following. A long path is walked in pieces; UCropoutPathContinueProcessor hands out the next piece, so a done piece with
+	// more to come (partial) is not the end.
+	const FMassNavMeshShortPathFragment& ShortPath = Context.GetExternalData(ShortPathHandle);
+	return ShortPath.IsDone() && !ShortPath.bPartialResult ? EStateTreeRunStatus::Succeeded : EStateTreeRunStatus::Running;
+}
+
+void FCropoutWalkTask::ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
+{
+	// Interrupted or done: the request is over, the continue processor must not lead the villager further along this path.
+	FCropoutPathRequestFragment& Request = Context.GetExternalData(PathRequestHandle);
+	if (Request.Serial == Context.GetInstanceData(*this).Serial)
+	{
+		Request.State = ECropoutPathState::None;
+	}
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -459,18 +565,35 @@ EStateTreeRunStatus FCropoutGatherTask::EnterState(FStateTreeExecutionContext& C
 	FInstanceDataType& Data = Context.GetInstanceData(*this);
 	Data.WobblingActor = nullptr;
 
-	AActor* Target = Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::Work);
-	double Duration = 0.0;
-	if (!Target || !CropoutBlueprintBridge::Interact(*Target, Duration))
+	const FCropoutTargetRef& Target = Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::Work);
+	UCropoutWorldSubsystem& World = Context.GetExternalData(WorldSubsystemHandle);
+	FVector TargetLocation;
+	float Duration = 0.f;
+	if (Target.IsEntity())
 	{
-		return Finish(Context, EStateTreeRunStatus::Failed);
+		if (!World.BeginWork(Target.Entity, Duration) || !GetTargetLocation(Context, Target, TargetLocation))
+		{
+			return Finish(Context, EStateTreeRunStatus::Failed);
+		}
+	}
+	else
+	{
+		// An actor that is not an interactable type (yet): its Blueprint still does the work.
+		AActor* Actor = Target.GetActor();
+		double ActorDuration = 0.0;
+		if (!Actor || !CropoutBlueprintBridge::Interact(*Actor, ActorDuration))
+		{
+			return Finish(Context, EStateTreeRunStatus::Failed);
+		}
+		CropoutBlueprintBridge::PlayWobble(*Actor, Context.GetExternalData(TransformHandle).GetTransform().GetLocation());
+		Data.WobblingActor = Actor;
+		Duration = static_cast<float>(ActorDuration);
+		TargetLocation = Actor->GetActorLocation();
 	}
 
-	// From here on the pattern is: start the effects, remember the time, stand, tell the avatar, order the wake-up.
-	CropoutBlueprintBridge::PlayWobble(*Target, Context.GetExternalData(TransformHandle).GetTransform().GetLocation());
-	Data.WobblingActor = Target;
-	Data.Remaining = static_cast<float>(Duration);
-	Stand(Context, Target->GetActorLocation());
+	// From here on the pattern is: remember the time, stand, tell the avatar, order the wake-up.
+	Data.Remaining = Duration;
+	Stand(Context, TargetLocation);
 	// Only the wish is written. If an avatar exists, the sync processor passes it on and the Blueprint plays the montage.
 	Context.GetExternalData(VisualHandle).SetAction(ECropoutVillagerAction::Work, Data.Remaining);
 	WakeAfter(Context, Data.Remaining);
@@ -481,11 +604,13 @@ EStateTreeRunStatus FCropoutGatherTask::Tick(FStateTreeExecutionContext& Context
 {
 	FInstanceDataType& Data = Context.GetInstanceData(*this);
 	FCropoutVillagerFragment& Villager = Context.GetExternalData(VillagerHandle);
-	// Ask again every time. The resource may have been destroyed since the last tick.
-	AActor* Target = Villager.GetTarget(ECropoutVillagerTarget::Work);
-	if (!Target)
+	UCropoutWorldSubsystem& World = Context.GetExternalData(WorldSubsystemHandle);
+	// Ask again every time. The resource may have been used up by another villager since the last tick.
+	const FCropoutTargetRef Target = Villager.GetTarget(ECropoutVillagerTarget::Work);
+	FVector TargetLocation;
+	if (!GetTargetLocation(Context, Target, TargetLocation))
 	{
-		return Finish(Context, EStateTreeRunStatus::Failed); // used up by another villager
+		return Finish(Context, EStateTreeRunStatus::Failed);
 	}
 
 	Data.Remaining -= DeltaTime;
@@ -495,8 +620,16 @@ EStateTreeRunStatus FCropoutGatherTask::Tick(FStateTreeExecutionContext& Context
 		return EStateTreeRunStatus::Running;
 	}
 
-	Data.WobblingActor = nullptr; // Remove Resource ends the wobble itself, and may destroy the target
-	const bool bTaken = CropoutBlueprintBridge::TakeResource(*Target, Villager.CarriedResource, Villager.CarriedQuantity);
+	bool bTaken = false;
+	if (Target.IsEntity())
+	{
+		bTaken = World.TakeResource(Target.Entity, Villager.CarriedResource, Villager.CarriedQuantity);
+	}
+	else if (AActor* Actor = Target.GetActor())
+	{
+		Data.WobblingActor = nullptr; // Remove Resource ends the wobble itself, and may destroy the target
+		bTaken = CropoutBlueprintBridge::TakeResource(*Actor, Villager.CarriedResource, Villager.CarriedQuantity);
+	}
 	return Finish(Context, bTaken ? EStateTreeRunStatus::Succeeded : EStateTreeRunStatus::Failed);
 }
 
@@ -520,19 +653,21 @@ void FCropoutGatherTask::ExitState(FStateTreeExecutionContext& Context, const FS
 EStateTreeRunStatus FCropoutFarmTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
 	FInstanceDataType& Data = Context.GetInstanceData(*this);
-	AActor* Crop = Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::Work);
+	const FCropoutTargetRef& Crop = Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::Work);
+	UCropoutWorldSubsystem& World = Context.GetExternalData(WorldSubsystemHandle);
 
-	// Read the tags first: Interact removes them while the crop changes its stage.
-	Data.bHarvest = Crop && Crop->ActorHasTag(Data.HarvestTag);
-	const bool bReady = Crop && (Data.bHarvest || Crop->ActorHasTag(Data.ReadyTag));
-	double Duration = 0.0;
-	if (!bReady || !CropoutBlueprintBridge::Interact(*Crop, Duration))
+	// Read the labels first: starting the work removes them while the crop changes its stage.
+	Data.bHarvest = Crop.IsEntity() && World.HasLabel(Crop.Entity, Data.HarvestTag);
+	const bool bReady = Data.bHarvest || (Crop.IsEntity() && World.HasLabel(Crop.Entity, Data.ReadyTag));
+	float Duration = 0.f;
+	FVector CropLocation;
+	if (!bReady || !GetTargetLocation(Context, Crop, CropLocation) || !World.BeginWork(Crop.Entity, Duration))
 	{
 		return Finish(Context, EStateTreeRunStatus::Failed); // another villager was faster
 	}
 
-	Data.Remaining = static_cast<float>(Duration);
-	Stand(Context, Crop->GetActorLocation());
+	Data.Remaining = Duration;
+	Stand(Context, CropLocation);
 	Context.GetExternalData(VisualHandle).SetAction(ECropoutVillagerAction::Work, Data.Remaining);
 	WakeAfter(Context, Data.Remaining);
 	return EStateTreeRunStatus::Running;
@@ -549,8 +684,9 @@ EStateTreeRunStatus FCropoutFarmTask::Tick(FStateTreeExecutionContext& Context, 
 	}
 
 	FCropoutVillagerFragment& Villager = Context.GetExternalData(VillagerHandle);
-	AActor* Crop = Villager.GetTarget(ECropoutVillagerTarget::Work);
-	const bool bDone = Crop && (!Data.bHarvest || CropoutBlueprintBridge::TakeResource(*Crop, Villager.CarriedResource, Villager.CarriedQuantity));
+	const FCropoutTargetRef& Crop = Villager.GetTarget(ECropoutVillagerTarget::Work);
+	UCropoutWorldSubsystem& World = Context.GetExternalData(WorldSubsystemHandle);
+	const bool bDone = Crop.IsEntity() && (!Data.bHarvest || World.TakeResource(Crop.Entity, Villager.CarriedResource, Villager.CarriedQuantity));
 	return Finish(Context, bDone ? EStateTreeRunStatus::Succeeded : EStateTreeRunStatus::Failed);
 }
 
@@ -564,7 +700,7 @@ void FCropoutFarmTask::ExitState(FStateTreeExecutionContext& Context, const FSta
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Unlike gathering, the total time is not known: others may build at the same time. So the work is done in steps, and after
-// each one the building says how much is left.
+// each one the building says how much is left. The stages themselves are changed by UCropoutConstructionProcessor.
 void FCropoutConstructTask::StartStep(FStateTreeExecutionContext& Context) const
 {
 	FInstanceDataType& Data = Context.GetInstanceData(*this);
@@ -575,12 +711,12 @@ void FCropoutConstructTask::StartStep(FStateTreeExecutionContext& Context) const
 
 EStateTreeRunStatus FCropoutConstructTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
-	const AActor* Building = Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::Work);
-	if (!Building)
+	FVector SiteLocation;
+	if (!GetTargetLocation(Context, Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::Work), SiteLocation))
 	{
 		return Finish(Context, EStateTreeRunStatus::Failed);
 	}
-	Stand(Context, Building->GetActorLocation());
+	Stand(Context, SiteLocation);
 	StartStep(Context);
 	return EStateTreeRunStatus::Running;
 }
@@ -588,8 +724,9 @@ EStateTreeRunStatus FCropoutConstructTask::EnterState(FStateTreeExecutionContext
 EStateTreeRunStatus FCropoutConstructTask::Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const
 {
 	FInstanceDataType& Data = Context.GetInstanceData(*this);
-	AActor* Building = Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::Work);
-	if (!Building || !Building->ActorHasTag(Data.BuildTag))
+	const FCropoutTargetRef& Site = Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::Work);
+	UCropoutWorldSubsystem& World = Context.GetExternalData(WorldSubsystemHandle);
+	if (!Site.IsEntity() || !World.HasLabel(Site.Entity, Data.BuildTag))
 	{
 		return Finish(Context, EStateTreeRunStatus::Succeeded); // removed, or finished by another villager
 	}
@@ -601,12 +738,7 @@ EStateTreeRunStatus FCropoutConstructTask::Tick(FStateTreeExecutionContext& Cont
 		return EStateTreeRunStatus::Running;
 	}
 
-	double RemainingWork = 0.0;
-	if (!CropoutBlueprintBridge::Interact(*Building, RemainingWork))
-	{
-		return Finish(Context, EStateTreeRunStatus::Failed);
-	}
-	if (RemainingWork <= 0.0)
+	if (World.AddConstructionWork(Site.Entity, Data.WorkPerStep) <= 0.f)
 	{
 		return Finish(Context, EStateTreeRunStatus::Succeeded);
 	}
@@ -626,13 +758,13 @@ void FCropoutConstructTask::ExitState(FStateTreeExecutionContext& Context, const
 EStateTreeRunStatus FCropoutDeliverTask::EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const
 {
 	FInstanceDataType& Data = Context.GetInstanceData(*this);
-	const AActor* DropOff = Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::DropOff);
-	if (!DropOff)
+	FVector DropOffLocation;
+	if (!GetTargetLocation(Context, Context.GetExternalData(VillagerHandle).GetTarget(ECropoutVillagerTarget::DropOff), DropOffLocation))
 	{
 		return Finish(Context, EStateTreeRunStatus::Failed);
 	}
 	Data.Remaining = Data.Duration;
-	Stand(Context, DropOff->GetActorLocation());
+	Stand(Context, DropOffLocation);
 	Context.GetExternalData(VisualHandle).SetAction(ECropoutVillagerAction::Deliver, Data.Duration);
 	WakeAfter(Context, Data.Duration);
 	return EStateTreeRunStatus::Running;

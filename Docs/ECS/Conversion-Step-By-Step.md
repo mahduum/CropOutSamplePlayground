@@ -4,6 +4,8 @@ Branch `cropout-ecs`, Unreal Engine 5.9. This document tells what was done, in w
 repeated for another project or entity type. The design itself is in `Cropout-ECS-Plan.md`. To read the code, start with the
 comment at the top of `Source/CropoutSampleProject/Mass/CropoutMassTypes.h`.
 
+**Stage 4** (trees, stones, crops, buildings and bridges as entities, path finding for thousands) is in `Stage4-Plan.md`.
+
 **Result.** 500 villagers used to take 47.6 ms per frame. They now take 14.8 ms, with the same jobs, orders, looks and sounds.
 
 | | Before | After |
@@ -271,13 +273,13 @@ flowchart LR
     sub["<b>Villager subsystem</b><br/>loads both at game start, turns the asset into a template,<br/>keeps the list of villagers"]
     ent["<b>Entities</b><br/>saved: place, job<br/>only while running: load, targets, hunger,<br/>path, tree state, looks, clip"]
     gm["<b>BP_GM</b><br/>the stock"]
-    actors["<b>Interactable actors</b><br/>trees, crops, buildings"]
+    world["<b>World subsystem</b> (stage 4)<br/>trees, crops, buildings, bridges as entities"]
   end
   subgraph save["Save: BP_SaveGM"]
     gi["<b>BP_GI</b><br/>fills the save object, writes it in the background: SAVE.sav"]
     sv["<b>Villagers</b><br/>list of ST_Villager: place, job"]
     sr["<b>Resources</b><br/>amount per kind"]
-    si["<b>Interactables</b><br/>place, class, progress"]
+    si["<b>EntityInteractables, EntityBridges</b><br/>class, place, progress, amount; bridge paths<br/>SaveVersion 2"]
   end
   settings --> sub
   config --> sub
@@ -286,7 +288,7 @@ flowchart LR
   sub --> ent
   ent <--> sv
   gm <--> sr
-  actors <--> si
+  world <--> si
   gi --- sv
 ```
 
@@ -316,8 +318,9 @@ delivered, buildings and crops when they change. There is no timer, and eating a
 ### Loading
 
 1. `BP_GI` reads the file when the game starts.
-2. After the island is built, `BP_GM` restores buildings and crops, then the stock, then the villagers (`Load Villagers`
-   calls `SpawnVillager` for each record).
+2. A save with `SaveVersion` below 2 (from before stage 4) is dropped and a new island starts.
+3. After the island is built, `BP_GM` restores the interactables (`LoadInteractables`, see `Stage4-Plan.md`), then the
+   stock, then the villagers (`Load Villagers` calls `SpawnVillager` for each record).
 
 | Value | Saved | After loading |
 | --- | --- | --- |

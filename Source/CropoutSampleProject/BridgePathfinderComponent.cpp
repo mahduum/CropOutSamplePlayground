@@ -4,6 +4,7 @@
 #include "BridgePathfinderComponent.h"
 
 #include "Kismet/KismetMathLibrary.h"
+#include "Mass/CropoutWorldSubsystem.h"
 #include "Kismet/KismetSystemLibrary.h"
 // Sets default values for this component's properties
 
@@ -190,6 +191,22 @@ void UBridgePathfinderComponent::BridgeInNav(const FVector& OffsetDirectionKey, 
 				PossibleConstructionPaths.FindAndRemoveChecked(OffsetDirectionKey);
 			}
 			//UE_LOG(LogCore, Warning, TEXT("Overlaps listed subclass of name: %s and segment shouldn't be allowed to be placed!"), *HitResultClass->GetName());
+			return;
+		}
+	}
+
+	// Trees, stones, buildings and bridges are entities, not actors: the trace only hits their shared instanced meshes. Ask the
+	// world subsystem instead, which searches only the grids of the blocking kinds. Bridges count with their whole path, also
+	// the parts not built yet.
+	if (const UCropoutWorldSubsystem* Interactables = UWorld::GetSubsystem<UCropoutWorldSubsystem>(GetWorld()))
+	{
+		if (BlockingKinds != 0 && !Interactables->IsAreaFreeOf(Origin, FVector2D(BoxExtentX, BoxExtentY), OffsetDirectionKey.ToOrientationRotator().Yaw, BlockingKinds))
+		{
+			if (AvailableDirections.Contains(OffsetDirectionKey))
+			{
+				AvailableDirections.Remove(OffsetDirectionKey);
+				PossibleConstructionPaths.FindAndRemoveChecked(OffsetDirectionKey);
+			}
 			return;
 		}
 	}

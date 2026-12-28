@@ -1,4 +1,5 @@
 #include "Mass/CropoutVillagerTrait.h"
+#include "Mass/CropoutNavigation.h"
 #include "Mass/EntityFragments.h"
 #include "MassActorSubsystem.h"
 #include "MassEntityTemplateRegistry.h"
@@ -15,6 +16,8 @@ void UCropoutVillagerTrait::BuildTemplate(FMassEntityTemplateBuildContext& Build
 	BuildContext.AddFragment<FTransformFragment>();
 	BuildContext.AddFragment<FMassActorFragment>();
 	BuildContext.AddFragment<FCropoutVillagerVisualFragment>();
+	// Where it wants to walk. Answered by UCropoutPathRequestProcessor, see CropoutNavigation.h.
+	BuildContext.AddFragment<FCropoutPathRequestFragment>();
 
 	// Values written here are the start values that every new villager is created with. Values that differ from villager to
 	// villager (position, saved job) are set after spawning, in UCropoutVillagerSubsystem::SpawnNow.

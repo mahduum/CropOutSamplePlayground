@@ -83,6 +83,14 @@ namespace
 			}
 		}
 
+		void SetBool(const int32 Index, const bool bValue)
+		{
+			if (const FBoolProperty* Bool = CastField<FBoolProperty>(Inputs[Index]))
+			{
+				Bool->SetPropertyValue_InContainer(Params->GetStructMemory(), bValue);
+			}
+		}
+
 		void Invoke()
 		{
 			Object.ProcessEvent(Function, Params->GetStructMemory());
@@ -172,5 +180,34 @@ bool AddResource(UObject& Target, const uint8 Resource, const int32 Quantity)
 bool ConsumeResource(UObject& Source, const uint8 Resource, const int32 Quantity)
 {
 	return SendAmount(Source, TEXT("Remove Target Resource"), Resource, Quantity);
+}
+
+void SpawnVillagers(UObject& GameMode, const int32 Count)
+{
+	FCall Call(GameMode, TEXT("Spawn Villagers"));
+	if (Call.Matches(1, 0))
+	{
+		Call.SetInteger(0, Count);
+		Call.Invoke();
+	}
+}
+
+void EndGame(UObject& GameMode, const bool bWin)
+{
+	FCall Call(GameMode, TEXT("End Game"));
+	if (Call.Matches(1, 0))
+	{
+		Call.SetBool(0, bWin);
+		Call.Invoke();
+	}
+}
+
+void SaveInteractables(UObject& GameInstance)
+{
+	FCall Call(GameInstance, TEXT("Update All Interactables"));
+	if (Call.Matches(0, 0))
+	{
+		Call.Invoke();
+	}
 }
 }

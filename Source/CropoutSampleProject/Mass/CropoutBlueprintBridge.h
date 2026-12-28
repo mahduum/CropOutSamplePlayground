@@ -1,7 +1,7 @@
 #pragma once
 
-// Only the villagers were converted. Trees, crops, buildings and the stock are still Blueprint actors with their own
-// logic, and C++ cannot include a Blueprint. This file is the border between the two worlds: it is the only place that
+// The game mode (stock, villager spawning, end of game) and the game instance (saving) are still Blueprints, and C++
+// cannot include a Blueprint. This file is the border between the two worlds: it is the only place that
 // knows names of Blueprint functions. If one of them is later moved to C++, only this file has to change.
 
 #include "CoreMinimal.h"
@@ -27,4 +27,13 @@ namespace CropoutBlueprintBridge
 
 	/** BPI_Resource.Remove Target Resource. */
 	bool ConsumeResource(UObject& Source, uint8 Resource, int32 Quantity);
+
+	/** BP_GM.Spawn Villagers: a finished house brings its inhabitants. */
+	void SpawnVillagers(UObject& GameMode, int32 Count);
+
+	/** BP_GM.End Game: the monument is finished. */
+	void EndGame(UObject& GameMode, bool bWin);
+
+	/** BPI_GI.Update All Interactables: writes the save game. */
+	void SaveInteractables(UObject& GameInstance);
 }

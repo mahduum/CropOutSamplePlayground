@@ -41,7 +41,11 @@ public class CropoutSampleProject : ModuleRules
 			"UAF",
 
 			// The notify class that spawns Niagara effects: read from the animations of villagers
-			"NiagaraAnimNotifies"
+			"NiagaraAnimNotifies",
+
+			// Path finding of the villagers (CropoutNavigation): the corridor built around a NavMesh path, and the spatial hash
+			// grid (THierarchicalHashGrid2D) that finds the nearest tree or crop among thousands
+			"NavCorridor", "AIModule"
 		});
 
 		// Uncomment if you are using Slate UI

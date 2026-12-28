@@ -6,17 +6,21 @@
 // THE TREE. States are tried from top to bottom, the first one whose conditions are true and whose tasks do not fail wins:
 //
 //   Root        on event Villager.JobChanged: choose again from here
-//     Deliver   if Is Carrying        Find Nearest Actor (town center)  > Walk > Put Down
-//     Collect   if job Food/Wood/Stone  Find Nearest Actor (job as tag) > Walk > Gather
-//     Farming   if job Farming        Work On Crop (Find Nearest Actor  > Walk > Farm), else Wait For Crops
-//     Build     if job Build          Find Nearest Actor (tag Build)    > Walk > Construct
+//     Deliver   if Is Carrying        Find Nearest Target (town center)  > Walk > Put Down
+//     Collect   if job Food/Wood/Stone  Find Nearest Target (job as label) > Walk > Gather
+//     Farming   if job Farming        Work On Crop (Find Nearest Target  > Walk > Farm), else Wait For Crops
+//     Build     if job Build          Find Nearest Target (label Build)  > Walk > Construct
 //     Idle      always possible       Walk (Find Wander Location) > Nap, or Recover (teleport) if there is no path
 //     Back To Idle   Set Job Idle, when nothing is left to do for the job
 //     Retry          short Wait, so that a failure cannot repeat every frame
 //   A finished cycle returns to Root. After gathering, Is Carrying is true, so Deliver wins: no explicit "next step".
 //
-//   Every "Walk" state has two tasks: one of our finders, then the engine's NavMesh Path Follow. The finder's output
-//   TargetLocation is bound to the input of Path Follow in the asset.
+//   Every "Walk" state has two tasks: one of our finders, which writes the destination into the villager's path request
+//   (FCropoutPathRequestFragment), then Cropout Walk, which asks for the path and waits until it is walked. No bindings:
+//   the request is entity data. The path itself is searched by a processor with a budget per frame, see CropoutNavigation.h.
+//
+// TARGETS. A target is an interactable ENTITY (tree, crop, building, bridge piece) or an ACTOR (the town center), see
+// FCropoutTargetRef. Entities are found and changed through UCropoutWorldSubsystem.
 //
 // HOW A NODE IS BUILT. A node is a struct that exists ONCE in the asset and is shared by all villagers. Therefore all its
 // functions are const, and nothing about a single villager may be stored in it. Data has two other places:
@@ -32,14 +36,18 @@
 // wake-up call (WakeAfter), or the villager sleeps forever. If a villager just stands there, look for a missing signal.
 // DeltaTime in Tick is the time since the tree was last ticked, not the frame time, so counting down with it is correct.
 
+#include "Mass/CropoutInteractableTypes.h"
 #include "Mass/CropoutMassTypes.h"
-#include "MassNavigationTypes.h"
+#include "MassMovementTypes.h"
 #include "MassStateTreeTypes.h"
 #include "Templates/SubclassOf.h"
 #include "CropoutVillagerTasks.generated.h"
 
 class UCropoutVillagerSubsystem;
+class UCropoutWorldSubsystem;
 class UMassSignalSubsystem;
+struct FCropoutPathRequestFragment;
+struct FMassDesiredMovementFragment;
 class UNiagaraSystem;
 struct FAgentHeightFragment;
 struct FAgentRadiusFragment;
@@ -146,8 +154,11 @@ protected:
 	/** Stops moving and turns to FaceLocation, if set. */
 	void Stand(FStateTreeExecutionContext& Context, const TOptional<FVector>& FaceLocation = {}) const;
 
-	/** Hands a destination to the stock path follow task. */
-	void SetDestination(FStateTreeExecutionContext& Context, const FVector& Destination, FMassTargetLocation& OutTarget) const;
+	/** Writes the destination for the next Cropout Walk. */
+	void SetDestination(FStateTreeExecutionContext& Context, const FVector& Destination) const;
+
+	/** Location of a target, or false if it is gone. */
+	bool GetTargetLocation(FStateTreeExecutionContext& Context, const FCropoutTargetRef& Target, FVector& OutLocation) const;
 
 	TStateTreeExternalDataHandle<FCropoutVillagerFragment> VillagerHandle;
 	TStateTreeExternalDataHandle<FCropoutVillagerVisualFragment> VisualHandle;
@@ -159,15 +170,17 @@ protected:
 	TStateTreeExternalDataHandle<FMassMovementParameters> MovementParamsHandle;
 	TStateTreeExternalDataHandle<UMassSignalSubsystem> SignalSubsystemHandle;
 	TStateTreeExternalDataHandle<UCropoutVillagerSubsystem> VillagerSubsystemHandle;
+	TStateTreeExternalDataHandle<UCropoutWorldSubsystem> WorldSubsystemHandle;
+	TStateTreeExternalDataHandle<FCropoutPathRequestFragment> PathRequestHandle;
 };
 
-/** Where to stand next to a target actor. */
+/** Where to stand next to a target. */
 USTRUCT()
 struct FCropoutApproachSettings
 {
 	GENERATED_BODY()
 
-	/** Measure Distance from the edge of the target's bounds (buildings) instead of its center (trees, crops). */
+	/** Measure Distance from the edge of the target's footprint (buildings) instead of its center (trees, crops). */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	bool bFromBounds = false;
 
@@ -184,39 +197,52 @@ struct FCropoutFindNearestActorInstanceData
 {
 	GENERATED_BODY()
 
-	/** Remember the found actor as work target or drop-off. */
+	/** Remember the found target as work target or drop-off. */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	ECropoutVillagerTarget Slot = ECropoutVillagerTarget::Work;
 
+	/**
+	 * Interactable entities of these kinds (trees and stones are resources, fields are crops, houses are buildings). Selected
+	 * by the kind tag of their archetype. None: no entities, only actors of ActorClass.
+	 */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (Bitmask, BitmaskEnum = "/Script/CropoutSampleProject.ECropoutInteractableKindFlags"))
+	int32 Kinds = static_cast<int32>(ECropoutInteractableKindFlags::None);
+
+	/** Actors of this class, for what is still an actor (the town center). None: no actors. */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	TSubclassOf<AActor> ActorClass;
 
-	/** Tags in order of preference: the next one is only tried when no actor with the previous one is reachable. Empty: any actor. */
+	/**
+	 * Labels (actor tags) in order of preference: the next one is only tried when nothing with the previous one is reachable.
+	 * Empty: anything.
+	 */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	TArray<FName> Tags;
 
-	/** Look for actors tagged with the villager's job instead of Tags. */
+	/** Look for the villager's job as label instead of Tags. */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	bool bUseJobAsTag = false;
 
-	/** First try the actor the player sent the villager to, if it matches the class and one of the tags. */
+	/** First try what the player sent the villager to, if it matches the class and one of the tags. */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	bool bPreferCommandTarget = false;
 
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	FCropoutApproachSettings Approach;
 
-	/** Give up after path tests to this many nearest actors per tag. */
+	/** Candidates tried per tag, nearest first. A candidate fails if no point next to it is reachable. */
 	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "1"))
 	int32 MaxPathTests = 16;
 };
 
 /**
- * Finds the nearest actor that can be reached. Put it on a parent state: it keeps running, or fails if there is none.
+ * Finds the nearest target that can be reached. Put it on a parent state: it keeps running, or fails if there is none.
  * On the parent (Collect) and not on a child (Walk) because a failing parent task rejects the whole branch at once, and
  * because the children then only deal with a target that exists. Replaces the EQS queries and BTT_FindNearestOfClass.
+ * Entities come from the spatial grid of UCropoutWorldSubsystem; "reachable" means "in the same NavMesh region", no path
+ * search is needed.
  */
-USTRUCT(meta = (DisplayName = "Cropout Find Nearest Actor"))
+USTRUCT(meta = (DisplayName = "Cropout Find Nearest Target"))
 struct FCropoutFindNearestActorTask : public FCropoutVillagerTaskBase
 {
 	GENERATED_BODY()
@@ -240,15 +266,13 @@ struct FCropoutFindApproachLocationInstanceData
 
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	FCropoutApproachSettings Approach;
-
-	UPROPERTY(EditAnywhere, Category = Output)
-	FMassTargetLocation TargetLocation;
 };
 
 /**
- * Reachable point next to the remembered actor. Place before NavMesh Path Follow and bind TargetLocation to it.
+ * Reachable point next to the remembered target, as destination for Cropout Walk (place it before Walk in the same state).
  * It returns Running, although its work is done at once: a task that returns Succeeded completes the whole state, and the
- * villager would never start to walk. Path Follow is the task that completes the state.
+ * villager would never start to walk. Walk is the task that completes the state.
+ * Bridge pieces are approached only from the side of the finished part, so nobody builds from the far shore.
  */
 USTRUCT(meta = (DisplayName = "Cropout Find Approach Location"))
 struct FCropoutFindApproachLocationTask : public FCropoutVillagerTaskBase
@@ -269,7 +293,6 @@ struct FCropoutFindWanderLocationInstanceData
 {
 	GENERATED_BODY()
 
-	//~ FMassTargetLocation below is the engine type that NavMesh Path Follow expects, so the two can be bound.
 	/** Wander around the nearest actor of this class. */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	TSubclassOf<AActor> AroundClass;
@@ -287,12 +310,9 @@ struct FCropoutFindWanderLocationInstanceData
 	/** Put the villager there at once instead of walking. Use it to recover a villager that has no path. */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	bool bTeleport = false;
-
-	UPROPERTY(EditAnywhere, Category = Output)
-	FMassTargetLocation TargetLocation;
 };
 
-/** Random point around an actor, to walk to (bind TargetLocation to NavMesh Path Follow) or to teleport to. */
+/** Random point around an actor, to walk to (with Cropout Walk after it) or to teleport to. */
 USTRUCT(meta = (DisplayName = "Cropout Find Wander Location"))
 struct FCropoutFindWanderLocationTask : public FCropoutVillagerTaskBase
 {
@@ -305,6 +325,55 @@ struct FCropoutFindWanderLocationTask : public FCropoutVillagerTaskBase
 protected:
 	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+
+USTRUCT()
+struct FCropoutWalkInstanceData
+{
+	GENERATED_BODY()
+
+	/** Speed style of Project Settings > Mass > Movement. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	FMassMovementStyleRef MovementStyle;
+
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0"))
+	float SpeedScale = 1.f;
+
+	/** Distance to the destination that counts as arrived. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "cm"))
+	float EndDistanceThreshold = 20.f;
+
+	/** Width of the corridor around the path in which the villager may avoid others. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "cm"))
+	float CorridorWidth = 600.f;
+
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "cm"))
+	float OffsetFromBoundaries = 10.f;
+
+	/** Number of this task's request, to recognize it in the fragment. */
+	UPROPERTY()
+	uint16 Serial = 0;
+};
+
+/**
+ * Walks to the destination a finder task wrote before it in the same state. Replaces the engine's NavMesh Path Follow.
+ *
+ * It searches no path itself. EnterState files a request, UCropoutPathRequestProcessor answers it within its budget per
+ * frame and starts the move, and the engine's path follow processor signals the end of the path. Tick only reads the
+ * result: Failed if there is no path, Succeeded at the end.
+ */
+USTRUCT(meta = (DisplayName = "Cropout Walk"))
+struct FCropoutWalkTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutWalkInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 };
 
 USTRUCT()
@@ -350,7 +419,7 @@ struct FCropoutGatherInstanceData
 	float Remaining = 0.f;
 
 	//~ Kept here and not looked up in the villager: a new order clears the villager's targets before this task is exited.
-	/** Actor whose wobble this task started and still has to end. */
+	/** Actor whose wobble this task started and still has to end. Only actors wobble, see Stage4-Plan.md. */
 	UPROPERTY()
 	TWeakObjectPtr<AActor> WobblingActor;
 };
@@ -420,6 +489,10 @@ struct FCropoutConstructInstanceData
 	/** Tag of an unfinished building. */
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	FName BuildTag = TEXT("Build");
+
+	/** Work added per step ("Invested Time" of BP_BuildingBase), divided by the building's difficulty. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0"))
+	float WorkPerStep = 0.4f;
 
 	UPROPERTY()
 	float Remaining = 0.f;

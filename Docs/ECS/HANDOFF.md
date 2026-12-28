@@ -1,6 +1,14 @@
 # Hand-off: Cropout on Mass Entity
 
-## Status, 2026-12-20 (read first; newer than the rest of this file)
+## Status, 2026-12-21 (read first; newer than the rest of this file)
+
+Stages 1 to 3 are committed (`fdd6605`, `aea7c7f`, `a1e81c7`). Stage 4 (the world as entities, bridges v2, path finding for
+thousands) is implemented and smoke-tested in PIE, in the working tree, not committed. Read `Stage4-Plan.md`: design with
+diagrams, what was tested, known limits. Next: draw calls (item 8), then the known limits, then measure 5,000 to 10,000.
+
+Stage 4 test scripts: `Saved/Analysis/s4/stage4_test.py`. Save backup: `Saved/Analysis/SaveGamesBackup/SAVE_before_stage4.sav`.
+
+## Status, 2026-12-20
 
 All three stages are implemented. Stages 1 and 2 are committed (`fdd6605`), stage 3 is in the working tree, unstaged.
 Read `Conversion-Step-By-Step.md` for what was done, how to set the distances, the measurements, what was not tested and known limits.

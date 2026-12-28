@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Mass/CropoutInteractableTypes.h"
 #include "Components/ActorComponent.h"
 #include "Kismet/KismetSystemLibrary.h"
 
@@ -53,8 +54,13 @@ public:
 	UPROPERTY(BlueprintAssignable, BlueprintCallable, Category="Build Mode")
 	FOnPathUpdated OnPathUpdated;
 
+	/** Actors that block the path (hit by the corner traces). Interactables are entities now: see BlockingKinds. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Build Mode")
 	TArray<TSubclassOf<AActor>> PathBlockers;
+
+	/** Interactable entities of these kinds block the path. Bridges also with the parts not built yet. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Build Mode", meta = (Bitmask, BitmaskEnum = "/Script/CropoutSampleProject.ECropoutInteractableKindFlags"))
+	int32 BlockingKinds = static_cast<int32>(ECropoutInteractableKindFlags::All);
 
 	UPROPERTY(EditAnywhere, Category="Debug")
 	TEnumAsByte<EDrawDebugTrace::Type> CornersLineTraceType;

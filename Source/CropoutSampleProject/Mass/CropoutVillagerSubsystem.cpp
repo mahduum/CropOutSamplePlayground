@@ -1,4 +1,5 @@
 #include "Mass/CropoutVillagerSubsystem.h"
+#include "Mass/CropoutWorldSubsystem.h"
 #include "Engine/DataTable.h"
 #include "Engine/World.h"
 #include "Mass/CropoutMassSettings.h"
@@ -161,8 +162,8 @@ void UCropoutVillagerSubsystem::ApplyJob(FCropoutVillagerFragment& Villager, con
 	if (Villager.Job != Job)
 	{
 		Villager.Job = Job;
-		Villager.WorkTarget = nullptr;
-		Villager.DropOffTarget = nullptr;
+		Villager.WorkTarget.Reset();
+		Villager.DropOffTarget.Reset();
 		Villager.ClearCarried();
 	}
 }
@@ -191,8 +192,11 @@ void UCropoutVillagerSubsystem::CommandVillager(ACropoutVillagerAvatar* Avatar, 
 
 	FCropoutVillagerFragment& Villager = FMassEntityView(*EntityManager, Avatar->GetEntity()).GetFragmentData<FCropoutVillagerFragment>();
 	ApplyJob(Villager, Job);
-	// Only a preference: Cropout Find Nearest Actor tries this actor first, then falls back to the nearest one.
-	Villager.CommandTarget = Target;
+	// Only a preference: Cropout Find Nearest Actor tries this target first, then falls back to the nearest one. A cursor
+	// stand-in passes on the interactable entity it shows.
+	const UCropoutWorldSubsystem* WorldSubsystem = UWorld::GetSubsystem<UCropoutWorldSubsystem>(GetWorld());
+	const FMassEntityHandle Interactable = WorldSubsystem ? WorldSubsystem->GetProxyEntity(Target) : FMassEntityHandle();
+	Villager.CommandTarget = Interactable.IsSet() ? FCropoutTargetRef::FromEntity(Interactable) : FCropoutTargetRef::FromActor(Target);
 	NotifyJobChanged(Avatar->GetEntity());
 }
 
