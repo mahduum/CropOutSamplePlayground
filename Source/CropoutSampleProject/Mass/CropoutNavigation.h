@@ -8,7 +8,8 @@
 //   StateTree tasks   only WRITE A REQUEST into FCropoutPathRequestFragment and go to sleep. No NavMesh query.
 //   Path request      UCropoutPathRequestProcessor answers at most N requests per frame (Project Settings > Cropout Mass),
 //                     fills the engine's path fragments, starts the move and wakes the villager if it has to decide again.
-//   Path continue     UCropoutPathContinueProcessor hands out the next piece of a long path. Pure data, runs on any thread.
+//   Path continue     UCropoutPathContinueProcessor hands out the next piece of a long path and frees blocked villagers.
+//                     Pure data, runs on any thread.
 //   Walk task         Cropout Walk waits for the outcome: Succeeded at the end of the path, Failed if there is none.
 //
 // The searches still run on the game thread, one after another: FindPath is synchronous. The budget keeps the frame time
@@ -18,6 +19,7 @@
 // parts of the NavMesh, and two points are connected exactly when their polygons have the same number.
 
 #include "AI/Navigation/NavigationTypes.h"
+#include "Mass/CropoutInteractableTypes.h"
 #include "MassEntityTypes.h"
 #include "MassMovementTypes.h"
 #include "MassProcessor.h"
@@ -80,10 +82,27 @@ struct FCropoutPathRequestFragment : public FMassFragment
 	UPROPERTY()
 	float OffsetFromBoundaries = 10.f;
 
+	//~ Watching for villagers that are blocked, see UCropoutPathContinueProcessor.
+	/** Where the villager was when it last got ahead, and for how long it has not since. */
+	UPROPERTY()
+	FVector ProgressLocation = FVector::ZeroVector;
+
+	UPROPERTY()
+	float BlockedSeconds = 0.f;
+
+	UPROPERTY()
+	uint8 BlockedRetries = 0;
+
+	//~ The villager's own place in the grid of taken places. Written by UCropoutVillagerSubsystem only.
+	FCropoutEntityGrid::FCellLocation PlaceCell;
+	bool bHasPlace = false;
+
 	void Request(const uint16 InSerial)
 	{
 		Serial = InSerial;
 		State = ECropoutPathState::Pending;
+		BlockedSeconds = 0.f;
+		BlockedRetries = 0;
 	}
 };
 
@@ -114,6 +133,9 @@ private:
 /**
  * Long paths are walked in pieces of a few points (the engine's "short path"). When a piece is done, this hands out the next
  * one. The engine leaves that to the StateTree, which would cost a tree tick per piece and villager. Runs on any thread.
+ *
+ * It also watches that walking villagers get ahead. Avoidance can hold one back for good: the others stand where it wants to
+ * go. Nothing in the engine ends such a walk, it would stand there forever (settings: Blocked ...).
  */
 UCLASS()
 class CROPOUTSAMPLEPROJECT_API UCropoutPathContinueProcessor : public UMassProcessor
@@ -124,11 +146,15 @@ public:
 	UCropoutPathContinueProcessor();
 
 protected:
+	virtual void InitializeInternal(UObject& Owner, const TSharedRef<FMassEntityManager>& EntityManager) override;
 	virtual void ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager) override;
 	virtual void Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context) override;
 
 private:
 	FMassEntityQuery FollowQuery;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMassSignalSubsystem> SignalSubsystem;
 };
 
 /**
@@ -148,11 +174,16 @@ public:
 	bool IsBuilt() const { return bBuilt; }
 	int32 GetNumRegions() const { return NumRegions; }
 
+	/** Ground area of a region in square meters, 0 for INDEX_NONE. */
+	double GetRegionArea(const int32 Region) const { return RegionAreas.IsValidIndex(Region) ? RegionAreas[Region] : 0.0; }
+
 	/** Tile update counter of the NavMesh when the regions were built. Differs from the live one: rebuild. */
 	uint64 BuiltFromUpdateCount = 0;
 
 private:
 	TMap<NavNodeRef, int32> PolyRegions;
+	/** Per region, in square meters. */
+	TArray<double> RegionAreas;
 	int32 NumRegions = 0;
 	bool bBuilt = false;
 };

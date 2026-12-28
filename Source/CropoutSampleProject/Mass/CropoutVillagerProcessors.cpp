@@ -5,6 +5,8 @@
 #include "Mass/CropoutMassTypes.h"
 #include "Mass/CropoutInstancedAnimation.h"
 #include "Mass/CropoutVillagerAvatar.h"
+#include "Mass/CropoutNavigation.h"
+#include "Mass/CropoutVillagerSubsystem.h"
 #include "Mass/EntityFragments.h"
 #include "MassActorSubsystem.h"
 #include "MassCommonTypes.h"
@@ -68,6 +70,82 @@ void UCropoutVillagerHungerProcessor::Execute(FMassEntityManager& EntityManager,
 			CropoutBlueprintBridge::ConsumeResource(*GameMode, Meal.Key, Meal.Value);
 		}
 	}
+}
+
+UCropoutVillagerGridProcessor::UCropoutVillagerGridProcessor()
+	: VillagerQuery(*this)
+{
+	ExecutionFlags = static_cast<int32>(EProcessorExecutionFlags::AllNetModes);
+	ExecutionOrder.ExecuteAfter.Add(UE::Mass::ProcessorGroupNames::Movement);
+	bRequiresGameThreadExecution = true; // the player's input reads the grid there
+}
+
+void UCropoutVillagerGridProcessor::ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager)
+{
+	VillagerQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadOnly);
+	VillagerQuery.AddRequirement<FCropoutVillagerGridCellFragment>(EMassFragmentAccess::ReadWrite);
+	VillagerQuery.AddConstSharedRequirement<FCropoutVillagerParameters>();
+	VillagerQuery.AddSubsystemRequirement<UCropoutVillagerSubsystem>(EMassFragmentAccess::ReadWrite);
+}
+
+void UCropoutVillagerGridProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
+{
+	VillagerQuery.ForEachEntityChunk(Context, [](FMassExecutionContext& ChunkContext)
+	{
+		UCropoutVillagerSubsystem* Subsystem = ChunkContext.GetMutableSubsystem<UCropoutVillagerSubsystem>();
+		if (!Subsystem)
+		{
+			return;
+		}
+		FCropoutEntityGrid& Grid = Subsystem->GetMutableGrid();
+		const FVector Extent(ChunkContext.GetConstSharedFragment<FCropoutVillagerParameters>().AgentRadius);
+		const TConstArrayView<FTransformFragment> Transforms = ChunkContext.GetFragmentView<FTransformFragment>();
+		const TArrayView<FCropoutVillagerGridCellFragment> Cells = ChunkContext.GetMutableFragmentView<FCropoutVillagerGridCellFragment>();
+		for (FMassExecutionContext::FEntityIterator It = ChunkContext.CreateEntityIterator(); It; ++It)
+		{
+			const FCropoutGridItem Item{ChunkContext.GetEntity(It)};
+			const FBox Bounds = FBox::BuildAABB(Transforms[It].GetTransform().GetLocation(), Extent);
+			FCropoutVillagerGridCellFragment& Cell = Cells[It];
+			Cell.Cell = Cell.bInGrid ? Grid.Move(Item, Cell.Cell, Bounds) : Grid.Add(Item, Bounds);
+			Cell.bInGrid = true;
+		}
+	});
+}
+
+UCropoutVillagerGridRemover::UCropoutVillagerGridRemover()
+	: Query(*this)
+{
+	ObservedTypes.Add(FCropoutVillagerGridCellFragment::StaticStruct());
+	ObservedOperations = EMassObservedOperationFlags::Remove;
+	ExecutionFlags = static_cast<int32>(EProcessorExecutionFlags::AllNetModes);
+	bRequiresGameThreadExecution = true;
+}
+
+void UCropoutVillagerGridRemover::ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager)
+{
+	Query.AddRequirement<FCropoutVillagerGridCellFragment>(EMassFragmentAccess::ReadWrite);
+	Query.AddRequirement<FCropoutPathRequestFragment>(EMassFragmentAccess::ReadWrite);
+	Query.AddSubsystemRequirement<UCropoutVillagerSubsystem>(EMassFragmentAccess::ReadWrite);
+}
+
+void UCropoutVillagerGridRemover::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
+{
+	Query.ForEachEntityChunk(Context, [](FMassExecutionContext& ChunkContext)
+	{
+		// Null while the world goes away: the grid is gone with it.
+		UCropoutVillagerSubsystem* Subsystem = ChunkContext.GetMutableSubsystem<UCropoutVillagerSubsystem>();
+		const TArrayView<FCropoutVillagerGridCellFragment> Cells = ChunkContext.GetMutableFragmentView<FCropoutVillagerGridCellFragment>();
+		const TArrayView<FCropoutPathRequestFragment> Requests = ChunkContext.GetMutableFragmentView<FCropoutPathRequestFragment>();
+		for (FMassExecutionContext::FEntityIterator It = ChunkContext.CreateEntityIterator(); Subsystem && It; ++It)
+		{
+			Subsystem->ReleasePlace(ChunkContext.GetEntity(It), Requests[It]);
+			if (Cells[It].bInGrid)
+			{
+				Subsystem->GetMutableGrid().Remove(FCropoutGridItem{ChunkContext.GetEntity(It)}, Cells[It].Cell);
+				Cells[It].bInGrid = false;
+			}
+		}
+	});
 }
 
 UCropoutVillagerAvatarSyncProcessor::UCropoutVillagerAvatarSyncProcessor()

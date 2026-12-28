@@ -149,6 +149,12 @@ public:
 	 */
 	void FindNearest(const FVector& Location, ECropoutInteractableKindFlags Kinds, FName Label, int32 MaxResults, TArray<FMassEntityHandle>& OutEntities) const;
 
+	/** Interactables of Kinds whose grid cells touch Box: may contain some that lie a little outside. */
+	void FindInBox(const FBox& Box, ECropoutInteractableKindFlags Kinds, TArray<FMassEntityHandle>& OutEntities) const;
+
+	/** Bounds of the mesh shown, in the space of the entity's transform. */
+	bool GetMeshBounds(FMassEntityHandle Entity, FTransform& OutTransform, FBox& OutBounds) const;
+
 	/** Grids that hold the interactables of Kinds with Label (any, if None). The filter for FindNearest and IsAreaFreeOf. */
 	void GetGridKeys(ECropoutInteractableKindFlags Kinds, FName Label, TArray<int32>& OutKeys) const;
 
@@ -157,6 +163,13 @@ public:
 
 	/** False only if both points are on the NavMesh and in different regions. Unknown counts as reachable. */
 	bool AreConnected(const FVector& From, const FVector& To) const;
+
+	/**
+	 * Where a path of a villager at Location can begin: Location itself, or the nearest walkable ground if it stands in a hole
+	 * of the NavMesh or on a scrap of it (see MinWalkableRegionArea). Returns false, and Location, if there is none within
+	 * TrappedEscapeRadius. Costs one polygon lookup for a villager that is not trapped.
+	 */
+	bool FindWalkableStart(const FVector& Location, FVector& OutStart) const;
 
 	/** Starts work: resources return CollectionTime, crops advance a stage. Returns false if there is nothing to do now. */
 	bool BeginWork(FMassEntityHandle Entity, float& OutDuration);

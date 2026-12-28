@@ -7,6 +7,7 @@
 // A world subsystem is created by the engine once per world, needs no placement and is found with
 // UWorld::GetSubsystem. It replaces "get all actors of class BP_Villager": with entities there are no actors to collect.
 
+#include "Mass/CropoutInteractableTypes.h"
 #include "Mass/EntityHandle.h"
 #include "MassSubsystemBase.h"
 #include "CropoutVillagerSubsystem.generated.h"
@@ -14,6 +15,8 @@
 class ACropoutVillagerAvatar;
 class UDataTable;
 class UMassEntityConfigAsset;
+struct FCropoutPathRequestFragment;
+struct FCropoutTargetRef;
 struct FCropoutVillagerFragment;
 struct FMassEntityManager;
 
@@ -64,22 +67,35 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Cropout|Villager")
 	int32 GetVillagerCount() const;
 
-	/** Where the player points. Villagers near it are shown as avatars, so that they can be selected at any distance. */
+	/** Where the player points. Villagers near it are shown as avatars, so that the player sees them in detail. */
 	UFUNCTION(BlueprintCallable, Category = "Cropout|Villager")
 	void SetCursorLocation(FVector Location) { CursorLocation = Location; }
 
 	const TOptional<FVector>& GetCursorLocation() const { return CursorLocation; }
 
-	/**
-	 * The villager the player is giving an order to, null for none. It keeps its avatar until the order is given: avatars are
-	 * pooled, so the player's reference could otherwise end up on another villager while the cursor moves to the target.
-	 */
-	UFUNCTION(BlueprintCallable, Category = "Cropout|Villager")
-	void SetSelectedVillager(AActor* Avatar);
-
-	FMassEntityHandle GetSelectedVillager() const { return SelectedVillager; }
-
 	bool IsValidJob(FName Job) const;
+
+	/** The job of a villager sent to Target: its first label or actor tag. None if that is no job. */
+	FName GetJobFor(const FCropoutTargetRef& Target) const;
+
+	/** Sends a villager to Target, see GetJobFor. Not while Mass processes. */
+	void CommandEntity(FMassEntityHandle Villager, const FCropoutTargetRef& Target);
+
+	/**
+	 * Every villager by its position, kept by UCropoutVillagerGridProcessor. The items know their cell only: read the exact
+	 * position from the entity.
+	 */
+	const FCropoutEntityGrid& GetGrid() const { return Grid; }
+	FCropoutEntityGrid& GetMutableGrid() { return Grid; }
+
+	/**
+	 * Places where villagers stand or are going to stand. A villager takes one when it chooses where to walk, so the next one
+	 * that comes to the same tree chooses another. Avoidance cannot do that: it lets go near the goal, and two villagers with
+	 * the same goal end up inside each other. A place is held until the villager takes another one or is destroyed.
+	 */
+	bool IsPlaceFree(const FVector& Place, FMassEntityHandle Villager) const;
+	void TakePlace(const FVector& Place, FMassEntityHandle Villager, FCropoutPathRequestFragment& Request);
+	void ReleasePlace(FMassEntityHandle Villager, FCropoutPathRequestFragment& Request);
 
 	/** Changes the job data only: a new job drops the carried load and the old targets. */
 	static void ApplyJob(FCropoutVillagerFragment& Villager, FName Job);
@@ -98,8 +114,10 @@ private:
 	/** Makes the villager's StateTree select again from the root. */
 	void NotifyJobChanged(FMassEntityHandle Entity) const;
 
+	FCropoutEntityGrid Grid;
+	FCropoutEntityGrid Places;
+
 	TOptional<FVector> CursorLocation;
-	FMassEntityHandle SelectedVillager;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UMassEntityConfigAsset> VillagerConfig;

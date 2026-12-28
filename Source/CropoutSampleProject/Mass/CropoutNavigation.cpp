@@ -2,6 +2,7 @@
 #include "Engine/World.h"
 #include "Mass/CropoutMassSettings.h"
 #include "Mass/CropoutMassTypes.h"
+#include "Mass/CropoutWorldSubsystem.h"
 #include "MassCommonFragments.h"
 #include "MassCommonTypes.h"
 #include "MassExecutionContext.h"
@@ -58,6 +59,8 @@ void UCropoutPathRequestProcessor::Execute(FMassEntityManager& EntityManager, FM
 		return;
 	}
 
+	const UCropoutWorldSubsystem* WorldSubsystem = UWorld::GetSubsystem<UCropoutWorldSubsystem>(World);
+
 	// The budget. Requests beyond it stay Pending and are answered in one of the next frames. Villagers that wait a frame
 	// longer just stand a moment longer; nobody notices, but a frame that takes 30 ms instead of 3 everybody does.
 	int32 Budget = FMath::Max(1, GetDefault<UCropoutMassSettings>()->MaxPathSearchesPerFrame);
@@ -109,7 +112,15 @@ void UCropoutPathRequestProcessor::Execute(FMassEntityManager& EntityManager, FM
 				continue;
 			}
 
-			FPathFindingQuery Query(NavSystem, *NavData, Start, Request.Destination);
+			// The ground under a villager can be cut away while it works next to a growing shrub or a new building. No path
+			// begins in such a hole, so the path begins at the nearest walkable ground, and the villager walks there first.
+			FVector PathStart = Start;
+			if (WorldSubsystem)
+			{
+				WorldSubsystem->FindWalkableStart(Start, PathStart);
+			}
+
+			FPathFindingQuery Query(NavSystem, *NavData, PathStart, Request.Destination);
 			const FPathFindingResult Result = NavData->FindPath(AgentProperties, Query);
 			// A partial path ends somewhere else, at the closest reachable point. For a villager that is no path.
 			if (!Result.IsSuccessful() || !Result.Path.IsValid() || Result.Path->IsPartial())
@@ -146,7 +157,11 @@ void UCropoutPathRequestProcessor::Execute(FMassEntityManager& EntityManager, FM
 			DesiredSpeed = FMath::Min(DesiredSpeed, DesiredMovements[It].DesiredMaxSpeedOverride);
 			MoveTarget.DesiredSpeed.Set(DesiredSpeed);
 			MoveTarget.CreateNewAction(EMassMovementAction::Move, *World);
+			// It stops at the goal. Avoidance then lets go near the end; otherwise the edge of the NavMesh pushes a villager away
+			// from its work, which is always right at such an edge.
+			MoveTarget.IntentAtGoal = EMassMovementAction::Stand;
 			Request.State = ECropoutPathState::Following;
+			Request.ProgressLocation = Start;
 			// A walking villager needs no decision now: the path follow processor signals the end of the path.
 			ToWake.Pop(EAllowShrinking::No);
 		}
@@ -176,18 +191,37 @@ UCropoutPathContinueProcessor::UCropoutPathContinueProcessor()
 	bRequiresGameThreadExecution = false;
 }
 
+void UCropoutPathContinueProcessor::InitializeInternal(UObject& Owner, const TSharedRef<FMassEntityManager>& EntityManager)
+{
+	Super::InitializeInternal(Owner, EntityManager);
+	SignalSubsystem = UWorld::GetSubsystem<UMassSignalSubsystem>(Owner.GetWorld());
+}
+
 void UCropoutPathContinueProcessor::ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager)
 {
-	FollowQuery.AddRequirement<FCropoutPathRequestFragment>(EMassFragmentAccess::ReadOnly);
+	FollowQuery.AddRequirement<FCropoutPathRequestFragment>(EMassFragmentAccess::ReadWrite);
+	FollowQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadOnly);
+	FollowQuery.AddRequirement<FMassMoveTargetFragment>(EMassFragmentAccess::ReadOnly);
 	FollowQuery.AddRequirement<FMassNavMeshCachedPathFragment>(EMassFragmentAccess::ReadWrite);
 	FollowQuery.AddRequirement<FMassNavMeshShortPathFragment>(EMassFragmentAccess::ReadWrite);
 }
 
 void UCropoutPathContinueProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
-	FollowQuery.ParallelForEachEntityChunk(Context, [](FMassExecutionContext& ChunkContext)
+	const UCropoutMassSettings* Settings = GetDefault<UCropoutMassSettings>();
+	const float BlockedTime = Settings->BlockedTime;
+	const float ArrivalDistance = Settings->BlockedArrivalDistance;
+	const int32 MaxRetries = Settings->BlockedMaxRetries;
+	// Chunks run in parallel and share this list. It is only touched in the rare case that a villager is blocked.
+	FCriticalSection WakeLock;
+	TArray<FMassEntityHandle> ToWake;
+
+	FollowQuery.ParallelForEachEntityChunk(Context, [BlockedTime, ArrivalDistance, MaxRetries, &WakeLock, &ToWake](FMassExecutionContext& ChunkContext)
 	{
-		const TConstArrayView<FCropoutPathRequestFragment> Requests = ChunkContext.GetFragmentView<FCropoutPathRequestFragment>();
+		const float DeltaTime = ChunkContext.GetDeltaTimeSeconds();
+		const TArrayView<FCropoutPathRequestFragment> Requests = ChunkContext.GetMutableFragmentView<FCropoutPathRequestFragment>();
+		const TConstArrayView<FTransformFragment> Transforms = ChunkContext.GetFragmentView<FTransformFragment>();
+		const TConstArrayView<FMassMoveTargetFragment> MoveTargets = ChunkContext.GetFragmentView<FMassMoveTargetFragment>();
 		const TArrayView<FMassNavMeshCachedPathFragment> CachedPaths = ChunkContext.GetMutableFragmentView<FMassNavMeshCachedPathFragment>();
 		const TArrayView<FMassNavMeshShortPathFragment> ShortPaths = ChunkContext.GetMutableFragmentView<FMassNavMeshShortPathFragment>();
 
@@ -195,16 +229,62 @@ void UCropoutPathContinueProcessor::Execute(FMassEntityManager& EntityManager, F
 		{
 			FMassNavMeshShortPathFragment& ShortPath = ShortPaths[It];
 			FMassNavMeshCachedPathFragment& CachedPath = CachedPaths[It];
-			if (Requests[It].State != ECropoutPathState::Following || !ShortPath.IsDone() || !ShortPath.bPartialResult || !CachedPath.Corridor.IsValid())
+			FCropoutPathRequestFragment& Request = Requests[It];
+			if (Request.State != ECropoutPathState::Following)
+			{
+				continue;
+			}
+			if (!ShortPath.IsDone() && MoveTargets[It].GetCurrentAction() == EMassMovementAction::Move)
+			{
+				const FVector Location = Transforms[It].GetTransform().GetLocation();
+				constexpr double AheadDistance = 40.0; // less is only swaying to and fro
+				if (FVector::DistSquared2D(Location, Request.ProgressLocation) > FMath::Square(AheadDistance))
+				{
+					Request.ProgressLocation = Location;
+					Request.BlockedSeconds = 0.f;
+					Request.BlockedRetries = 0;
+					continue;
+				}
+				Request.BlockedSeconds += DeltaTime;
+				if (Request.BlockedSeconds < BlockedTime)
+				{
+					continue;
+				}
+				Request.BlockedSeconds = 0.f;
+				if (FVector::Dist2D(Location, Request.Destination) <= ArrivalDistance)
+				{
+					ShortPath.bPartialResult = false;
+					ShortPath.bDone = true; // the Walk task succeeds
+				}
+				else if (Request.BlockedRetries < MaxRetries)
+				{
+					++Request.BlockedRetries;
+					Request.State = ECropoutPathState::Pending;
+					continue;
+				}
+				else
+				{
+					Request.State = ECropoutPathState::Failed;
+				}
+				FScopeLock Lock(&WakeLock);
+				ToWake.Add(ChunkContext.GetEntity(It));
+				continue;
+			}
+			if (!ShortPath.IsDone() || !ShortPath.bPartialResult || !CachedPath.Corridor.IsValid())
 			{
 				continue;
 			}
 			// Same as FMassNavMeshPathFollowTask::UpdateShortPath.
-			ShortPath.RequestShortPath(CachedPath.Corridor, CachedPath.NavPathNextStartIndex, FMassNavMeshCachedPathFragment::NumLeadingPoints, Requests[It].EndDistance);
+			ShortPath.RequestShortPath(CachedPath.Corridor, CachedPath.NavPathNextStartIndex, FMassNavMeshCachedPathFragment::NumLeadingPoints, Request.EndDistance);
 			CachedPath.NavPathNextStartIndex += static_cast<uint16>(FMath::Max(ShortPath.NumPoints
 				- FMassNavMeshShortPathFragment::NumPointsBeyondUpdate - FMassNavMeshCachedPathFragment::NumLeadingPoints, 0));
 		}
 	});
+
+	if (SignalSubsystem && !ToWake.IsEmpty())
+	{
+		SignalSubsystem->SignalEntities(UE::Mass::Signals::NewStateTreeTaskRequired, ToWake);
+	}
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -227,6 +307,7 @@ namespace
 bool FCropoutNavRegions::Rebuild(const ARecastNavMesh& NavMesh)
 {
 	PolyRegions.Reset();
+	RegionAreas.Reset();
 	NumRegions = 0;
 	bBuilt = false;
 	BuiltFromUpdateCount = NavMesh.GetTotalUpdatedTilesCount();
@@ -288,8 +369,10 @@ bool FCropoutNavRegions::Rebuild(const ARecastNavMesh& NavMesh)
 		if (!Region)
 		{
 			Region = &RootToRegion.Add(Root, NumRegions++);
+			RegionAreas.Add(0.0);
 		}
 		Pair.Value = *Region;
+		RegionAreas[*Region] += NavMesh.GetPolySurfaceArea(Pair.Key) / 10000.0; // cm2 to m2
 	}
 	bBuilt = true;
 	return true;

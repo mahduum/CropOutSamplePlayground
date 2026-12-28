@@ -51,6 +51,51 @@ public:
 	float NavRegionRebuildDelay = 0.5f;
 
 	/**
+	 * Square meters. Connected parts of the NavMesh smaller than this do not count as walkable ground. Such scraps are left inside the hole
+	 * that a shrub or a building cuts. A villager standing on one is trapped, and none should be sent there.
+	 */
+	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0"))
+	float MinWalkableRegionArea = 20.f;
+
+	/**
+	 * A villager whose ground was cut away (something grew or was built next to it) first walks to the nearest walkable
+	 * ground within this distance. Larger than half of the largest building; smaller than the width of the water, or
+	 * villagers could cross it.
+	 */
+	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0", Units = "cm"))
+	float TrappedEscapeRadius = 400.f;
+
+	/**
+	 * Distance between the places where villagers stand around a tree, a stone or the drop-off. Each villager takes a place
+	 * of its own as soon as it sets out. Smaller lets more work at one target, too small and they stand inside each other.
+	 */
+	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "20", Units = "cm"))
+	float PlaceSpacing = 80.f;
+
+	/** Rows of places around a target. When all are taken, further villagers share places. */
+	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "1", ClampMax = "8"))
+	int32 PlaceRows = 3;
+
+	/** How much farther a villager walks around the target for a place in the front row before it takes the next row. */
+	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0", Units = "cm"))
+	float PlaceRowDetour = 250.f;
+
+	/** A walking villager that does not get ahead for this long is blocked, usually by others that avoid it. */
+	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0.5", Units = "s"))
+	float BlockedTime = 1.5f;
+
+	/**
+	 * A blocked villager this close to its goal has arrived: when many work at one tree they cannot all stand at the same
+	 * point. Farther away it searches a new path.
+	 */
+	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0", Units = "cm"))
+	float BlockedArrivalDistance = 200.f;
+
+	/** After this many new paths without getting ahead the walk fails and the villager chooses again what to do. */
+	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "1"))
+	int32 BlockedMaxRetries = 3;
+
+	/**
 	 * Every kind of tree, stone, shrub, crop, building and bridge piece. Spawning an actor class listed here makes an entity
 	 * of that type instead of the actor (see UCropoutWorldSubsystem::SpawnInteractable).
 	 */
@@ -68,6 +113,54 @@ public:
 	/** Largest number of stand-ins at a time. */
 	UPROPERTY(Config, EditAnywhere, Category = "Interactables", meta = (ClampMin = "1", ClampMax = "64"))
 	int32 MaxCursorProxies = 8;
+
+	/** Size of the cells of the grid that holds the villagers, for selecting them. About the size of a small group. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection", meta = (ClampMin = "100", Units = "cm"))
+	float VillagerGridCellSize = 500.f;
+
+	/** Height of the highest selectable thing (a tree). Higher parts cannot be clicked. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection", meta = (ClampMin = "0", Units = "cm"))
+	float SelectableHeight = 1500.f;
+
+	/** How far below height 0 the ground may lie. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection", meta = (ClampMin = "0", Units = "cm"))
+	float GroundTolerance = 50.f;
+
+	/** Screen pixels. A click that misses a villager by less still selects it: zoomed out they are very small. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection", meta = (ClampMin = "0"))
+	float MinPickRadius = 14.f;
+
+	/** Screen pixels. A press that moves less is a click, more is a drag. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection", meta = (ClampMin = "0"))
+	float ClickTolerance = 10.f;
+
+	/** Off: an order ends the selection. On: the villagers stay selected for the next order. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection")
+	bool bKeepSelectionAfterOrder = false;
+
+	/** Flat mesh shown under every selected villager. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection|Looks")
+	TSoftObjectPtr<UStaticMesh> SelectionMarkerMesh = TSoftObjectPtr<UStaticMesh>(FSoftObjectPath(TEXT("/Engine/BasicShapes/Plane.Plane")));
+
+	UPROPERTY(Config, EditAnywhere, Category = "Selection|Looks")
+	TSoftObjectPtr<UMaterialInterface> SelectionMarkerMaterial;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Selection|Looks", meta = (ClampMin = "1", Units = "cm"))
+	float SelectionMarkerRadius = 90.f;
+
+	/** Above the feet, so that the marker does not flicker with the ground. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection|Looks", meta = (Units = "cm"))
+	float SelectionMarkerHeight = 8.f;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Selection|Looks")
+	FLinearColor SelectionBoxFill = FLinearColor(1.f, 1.f, 1.f, 0.12f);
+
+	UPROPERTY(Config, EditAnywhere, Category = "Selection|Looks")
+	FLinearColor SelectionBoxBorder = FLinearColor(1.f, 1.f, 1.f, 0.9f);
+
+	/** Screen pixels. */
+	UPROPERTY(Config, EditAnywhere, Category = "Selection|Looks", meta = (ClampMin = "1"))
+	float SelectionBoxThickness = 2.f;
 
 	/** Render target that removes grass and paints dirt under interactables (RT_Draw of BP_Interactable). */
 	UPROPERTY(Config, EditAnywhere, Category = "Interactables")

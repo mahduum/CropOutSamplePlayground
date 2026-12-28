@@ -64,8 +64,7 @@ void UCropoutVillagerVisualizationLODProcessor::Execute(FMassEntityManager& Enti
 		return;
 	}
 	const FVector Cursor = Subsystem->GetCursorLocation().GetValue();
-	const FMassEntityHandle Selected = Subsystem->GetSelectedVillager();
-	CursorQuery.ForEachEntityChunk(Context, [&Cursor, Selected](FMassExecutionContext& ChunkContext)
+	CursorQuery.ForEachEntityChunk(Context, [&Cursor](FMassExecutionContext& ChunkContext)
 	{
 		const float RadiusSquared = FMath::Square(ChunkContext.GetConstSharedFragment<FCropoutVillagerParameters>().InteractionRadius);
 		const TConstArrayView<FTransformFragment> Transforms = ChunkContext.GetFragmentView<FTransformFragment>();
@@ -75,7 +74,7 @@ void UCropoutVillagerVisualizationLODProcessor::Execute(FMassEntityManager& Enti
 			// Off stays off: such a villager is too far away to be seen at all.
 			const bool bNearCursor = LODs[It].LOD < EMassLOD::Off
 				&& FVector::DistSquared2D(Transforms[It].GetTransform().GetLocation(), Cursor) < RadiusSquared;
-			if (bNearCursor || ChunkContext.GetEntity(It) == Selected)
+			if (bNearCursor)
 			{
 				LODs[It].LOD = EMassLOD::High;
 				LODs[It].LODSignificance = static_cast<float>(EMassLOD::High);

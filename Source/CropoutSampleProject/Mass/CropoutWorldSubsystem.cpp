@@ -336,7 +336,16 @@ bool UCropoutWorldSubsystem::HasLabel(const FMassEntityHandle Entity, const FNam
 FName UCropoutWorldSubsystem::GetFirstLabel(const FMassEntityHandle Entity) const
 {
 	const FCropoutInteractableTypeFragment* TypeFragment = GetTypeFragment(Entity);
-	return TypeFragment && !TypeFragment->Type->Labels.IsEmpty() ? TypeFragment->Type->Labels[0] : NAME_None;
+	if (!TypeFragment)
+	{
+		return NAME_None;
+	}
+	if (!TypeFragment->Type->Labels.IsEmpty())
+	{
+		return TypeFragment->Type->Labels[0];
+	}
+	// Like the tags of a cursor stand-in: a building without labels of its own is "Build" while it is under construction.
+	return StateToLabel(FMassEntityView(*GetEntityManager(), Entity).GetFragmentData<FCropoutInteractableFragment>().GetState());
 }
 
 bool UCropoutWorldSubsystem::IsOfKind(const FMassEntityHandle Entity, const ECropoutInteractableKindFlags Kinds) const
@@ -755,6 +764,53 @@ void UCropoutWorldSubsystem::FindNearest(const FVector& Location, const ECropout
 	{
 		OutEntities.Add(Candidates[Index].Value);
 	}
+}
+
+void UCropoutWorldSubsystem::FindInBox(const FBox& Box, const ECropoutInteractableKindFlags Kinds, TArray<FMassEntityHandle>& OutEntities) const
+{
+	OutEntities.Reset();
+	TArray<int32> Keys;
+	GetGridKeys(Kinds, NAME_None, Keys);
+	TArray<FCropoutGridItem> Found;
+	for (const int32 Key : Keys)
+	{
+		if (Grids.IsValidIndex(Key))
+		{
+			Grids[Key]->Query(Box, Found);
+		}
+	}
+	for (const FCropoutGridItem& Item : Found)
+	{
+		OutEntities.Add(Item.Entity);
+	}
+}
+
+bool UCropoutWorldSubsystem::GetMeshBounds(const FMassEntityHandle Entity, FTransform& OutTransform, FBox& OutBounds) const
+{
+	const FCropoutInteractableTypeFragment* TypeFragment = GetTypeFragment(Entity);
+	if (!TypeFragment)
+	{
+		return false;
+	}
+	const FMassEntityView View(*GetEntityManager(), Entity);
+	const FCropoutInteractableFragment& Data = View.GetFragmentData<FCropoutInteractableFragment>();
+	if (Data.bRemoved)
+	{
+		return false;
+	}
+	OutTransform = View.GetFragmentData<FTransformFragment>().GetTransform();
+	const TArray<TObjectPtr<UStaticMesh>>& Meshes = TypeFragment->Type->Meshes;
+	if (const UStaticMesh* Mesh = Meshes.IsValidIndex(Data.MeshIndex) ? Meshes[Data.MeshIndex] : nullptr)
+	{
+		OutBounds = Mesh->GetBoundingBox();
+	}
+	else
+	{
+		// A stage without a mesh (a site where nothing stands yet): its footprint.
+		const FVector2D HalfSize = GetHalfSize(TypeFragment->TypeIndex, FTransform::Identity);
+		OutBounds = FBox(FVector(-HalfSize, 0.0), FVector(HalfSize, 50.0));
+	}
+	return true;
 }
 
 bool UCropoutWorldSubsystem::IsAreaFree(const FVector Center, const FVector2D HalfSize, const float Yaw) const
@@ -1355,4 +1411,45 @@ bool UCropoutWorldSubsystem::AreConnected(const FVector& From, const FVector& To
 	const int32 A = GetNavRegion(From);
 	const int32 B = GetNavRegion(To);
 	return A == INDEX_NONE || B == INDEX_NONE || A == B;
+}
+
+bool UCropoutWorldSubsystem::FindWalkableStart(const FVector& Location, FVector& OutStart) const
+{
+	OutStart = Location;
+	const ARecastNavMesh* NavMesh = GetNavMesh();
+	if (!NavMesh || !NavRegions.IsBuilt() || NavRegions.BuiltFromUpdateCount != NavMesh->GetTotalUpdatedTilesCount())
+	{
+		return true; // unknown while the NavMesh changes: assume that all is well, the request is repeated if it fails
+	}
+	const UCropoutMassSettings* Settings = GetDefault<UCropoutMassSettings>();
+	// As far as the path search looks around its start point. With the larger projection extent a villager in a hole would
+	// count as standing on the ground beside it.
+	const double Reach = VillagerAgent.AgentRadius;
+	const FVector Extent(Reach, Reach, Settings->NavProjectionExtent.Z);
+	auto IsWalkable = [this, NavMesh, Settings, &Extent](const FVector& Point)
+	{
+		const int32 Region = NavRegions.FindRegion(*NavMesh, Point, Extent);
+		return Region != INDEX_NONE && NavRegions.GetRegionArea(Region) >= Settings->MinWalkableRegionArea;
+	};
+	if (IsWalkable(Location))
+	{
+		return true;
+	}
+
+	// Trapped: rings around the villager, the nearest first.
+	constexpr int32 NumDirections = 16;
+	for (double Radius = Reach; Radius <= Settings->TrappedEscapeRadius; Radius += Reach)
+	{
+		for (int32 Index = 0; Index < NumDirections; ++Index)
+		{
+			const FVector Point = Location + FVector::ForwardVector.RotateAngleAxis(Index * 360.0 / NumDirections, FVector::UpVector) * Radius;
+			FNavLocation OnGround;
+			if (IsWalkable(Point) && NavMesh->ProjectPoint(Point, OnGround, Extent))
+			{
+				OutStart = OnGround.Location;
+				return true;
+			}
+		}
+	}
+	return false;
 }

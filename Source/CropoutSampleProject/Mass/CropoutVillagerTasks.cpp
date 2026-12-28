@@ -81,11 +81,15 @@ namespace
 		FVillagerNav(UWorld* InWorld, const UCropoutWorldSubsystem& InRegions, const FVector& InLocation, const float Radius, const float Height)
 			: Regions(InRegions)
 			, Location(InLocation)
+			, Start(InLocation)
 			, Extent(GetDefault<UCropoutMassSettings>()->NavProjectionExtent)
 		{
 			System = FNavigationSystem::GetCurrent<UNavigationSystemV1>(InWorld);
 			// A level can have one NavMesh per agent size. Pick the one that the path request will use: same radius and height.
 			Data = System ? System->GetNavDataForProps(FNavAgentProperties(Radius, Height), Location) : nullptr;
+			// The same start as the path request processor will use, so that "reachable" here means "path found" there, also for
+			// a villager whose ground was cut away.
+			Regions.FindWalkableStart(Location, Start);
 		}
 
 		bool Project(const FVector& Point, FVector& OutPoint) const
@@ -101,7 +105,7 @@ namespace
 
 		bool ProjectReachable(const FVector& Point, FVector& OutPoint) const
 		{
-			return Project(Point, OutPoint) && Regions.AreConnected(Location, OutPoint);
+			return Project(Point, OutPoint) && Regions.AreConnected(Start, OutPoint);
 		}
 
 		/** Reachable point at the side of the target that is closest to the villager. */
@@ -137,11 +141,60 @@ namespace
 			return false;
 		}
 
+		/** A place at the target that no other villager stands at or walks to. False if all are taken. */
+		bool FindFreePlace(const FTargetShape& Target, const FCropoutApproachSettings& Settings, const UCropoutVillagerSubsystem& Villagers,
+			const FMassEntityHandle Villager, FVector& OutPoint) const
+		{
+			const UCropoutMassSettings* MassSettings = GetDefault<UCropoutMassSettings>();
+			const double Spacing = MassSettings->PlaceSpacing;
+			const bool bOneSide = Target.OnlyFrom.IsSet(); // bridge pieces, see FindApproach
+			const FVector FirstDirection = bOneSide ? Target.OnlyFrom.GetValue()
+				: (Location - Target.Center).GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+			const FQuat ToLocal = FQuat(FVector::UpVector, -FMath::DegreesToRadians(Target.Yaw));
+
+			// Every place in all rows, then the one with the shortest way first. A row farther out costs a detour, so a tree is
+			// surrounded before a second row forms, but nobody walks around a whole building for the front row.
+			TArray<TPair<double, FVector>, TInlineAllocator<128>> Candidates;
+			for (int32 Row = 0; Row < MassSettings->PlaceRows; ++Row)
+			{
+				const double Distance = Settings.Distance + Row * Spacing;
+				const double Radius = Distance + (Settings.bFromBounds || bOneSide ? Target.HalfSize.GetMax() : 0.0);
+				constexpr int32 MaxPlacesPerRow = 64;
+				const int32 NumPlaces = bOneSide ? 3 : FMath::Clamp(FMath::FloorToInt32(UE_DOUBLE_TWO_PI * Radius / Spacing), 1, MaxPlacesPerRow);
+				const double AngleStep = bOneSide ? 25.0 : 360.0 / NumPlaces;
+				for (int32 Index = 0; Index < NumPlaces; ++Index)
+				{
+					const int32 Step = (Index % 2 ? 1 : -1) * ((Index + 1) / 2);
+					const FVector Direction = FirstDirection.RotateAngleAxis(AngleStep * Step, FVector::UpVector);
+					double Edge = 0.0;
+					if (Settings.bFromBounds || bOneSide)
+					{
+						const FVector Local = ToLocal.RotateVector(Direction);
+						Edge = FMath::Min(Target.HalfSize.X / FMath::Max(FMath::Abs(Local.X), UE_KINDA_SMALL_NUMBER),
+							Target.HalfSize.Y / FMath::Max(FMath::Abs(Local.Y), UE_KINDA_SMALL_NUMBER));
+					}
+					const FVector Point = Target.Center + Direction * (Edge + Distance);
+					Candidates.Emplace(FVector::Dist2D(Location, Point) + Row * MassSettings->PlaceRowDetour, Point);
+				}
+			}
+			Candidates.Sort([](const TPair<double, FVector>& A, const TPair<double, FVector>& B) { return A.Key < B.Key; });
+			for (const TPair<double, FVector>& Candidate : Candidates)
+			{
+				// The grid first, it is cheaper than the NavMesh. Then again, because the projection moves the point.
+				if (Villagers.IsPlaceFree(Candidate.Value, Villager) && ProjectReachable(Candidate.Value, OutPoint) && Villagers.IsPlaceFree(OutPoint, Villager))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
 	private:
 		const UCropoutWorldSubsystem& Regions;
 		UNavigationSystemV1* System = nullptr;
 		const ANavigationData* Data = nullptr;
 		FVector Location;
+		FVector Start;
 		FVector Extent;
 	};
 
@@ -276,6 +329,8 @@ void FCropoutVillagerTaskBase::SetDestination(FStateTreeExecutionContext& Contex
 	FCropoutPathRequestFragment& Request = Context.GetExternalData(PathRequestHandle);
 	Request.Destination = Destination;
 	Request.bHasDestination = true;
+	// From now on others choose a different place.
+	Context.GetExternalData(VillagerSubsystemHandle).TakePlace(Destination, ToMass(Context).GetEntity(), Request);
 }
 
 bool FCropoutVillagerTaskBase::GetTargetLocation(FStateTreeExecutionContext& Context, const FCropoutTargetRef& Target, FVector& OutLocation) const
@@ -416,7 +471,9 @@ EStateTreeRunStatus FCropoutFindApproachLocationTask::EnterState(FStateTreeExecu
 
 	FVector Point;
 	FTargetShape Shape;
-	if (!GetShape(World, Context.GetExternalData(VillagerHandle).GetTarget(Data.Slot), Shape) || !Nav.FindApproach(Shape, Data.Approach, Point))
+	if (!GetShape(World, Context.GetExternalData(VillagerHandle).GetTarget(Data.Slot), Shape)
+		|| (!Nav.FindFreePlace(Shape, Data.Approach, Context.GetExternalData(VillagerSubsystemHandle), ToMass(Context).GetEntity(), Point)
+			&& !Nav.FindApproach(Shape, Data.Approach, Point))) // all taken: share one
 	{
 		return Finish(Context, EStateTreeRunStatus::Failed);
 	}

@@ -11,7 +11,9 @@
 // The query is more than a filter. From the declared read/write access Mass works out which processors may run at the same
 // time on different threads, so a wrong declaration is a threading bug.
 
+#include "Mass/CropoutInteractableTypes.h"
 #include "MassEntityQuery.h"
+#include "MassObserverProcessor.h"
 #include "MassProcessor.h"
 #include "CropoutVillagerProcessors.generated.h"
 
@@ -34,6 +36,53 @@ protected:
 
 private:
 	FMassEntityQuery VillagerQuery;
+};
+
+/** Where a villager is in the grid of UCropoutVillagerSubsystem. Written by the two processors below only. */
+USTRUCT()
+struct FCropoutVillagerGridCellFragment : public FMassFragment
+{
+	GENERATED_BODY()
+
+	FCropoutEntityGrid::FCellLocation Cell;
+	bool bInGrid = false;
+};
+
+/**
+ * Keeps the villager grid up to date while they walk. Costs a comparison per villager; only one that crosses into another
+ * cell is filed again. The pattern of the engine's obstacle grid (UMassNavigationObstacleGridProcessor).
+ */
+UCLASS()
+class CROPOUTSAMPLEPROJECT_API UCropoutVillagerGridProcessor : public UMassProcessor
+{
+	GENERATED_BODY()
+
+public:
+	UCropoutVillagerGridProcessor();
+
+protected:
+	virtual void ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager) override;
+	virtual void Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context) override;
+
+private:
+	FMassEntityQuery VillagerQuery;
+};
+
+/** Takes a villager out of the grid, and frees its place, when it is destroyed. */
+UCLASS()
+class CROPOUTSAMPLEPROJECT_API UCropoutVillagerGridRemover : public UMassObserverProcessor
+{
+	GENERATED_BODY()
+
+public:
+	UCropoutVillagerGridRemover();
+
+protected:
+	virtual void ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager) override;
+	virtual void Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context) override;
+
+private:
+	FMassEntityQuery Query;
 };
 
 /**

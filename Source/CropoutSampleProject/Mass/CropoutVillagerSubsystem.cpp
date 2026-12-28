@@ -3,6 +3,7 @@
 #include "Engine/DataTable.h"
 #include "Engine/World.h"
 #include "Mass/CropoutMassSettings.h"
+#include "Mass/CropoutNavigation.h"
 #include "Mass/CropoutMassTypes.h"
 #include "Mass/CropoutVillagerAvatar.h"
 #include "Mass/EntityFragments.h"
@@ -32,6 +33,37 @@ void UCropoutVillagerSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 	const UCropoutMassSettings* Settings = GetDefault<UCropoutMassSettings>();
 	VillagerConfig = Settings->VillagerConfig.LoadSynchronous();
 	JobTable = Settings->JobTable.LoadSynchronous();
+	Grid.Initialize(Settings->VillagerGridCellSize); // before the first villager: Mass processes only after this
+	Places.Initialize(Settings->PlaceSpacing * 2.f);
+}
+
+bool UCropoutVillagerSubsystem::IsPlaceFree(const FVector& Place, const FMassEntityHandle Villager) const
+{
+	// A little less than the spacing: neighbours on a circle, or moved by the projection on the NavMesh, are slightly closer.
+	const double MinDistance = GetDefault<UCropoutMassSettings>()->PlaceSpacing * 0.85;
+	TArray<FCropoutGridItem, TInlineAllocator<16>> Near;
+	Places.Query(FBox::BuildAABB(Place, FVector(MinDistance)), Near);
+	const FVector2f Place2D(FVector2D(Place.X, Place.Y));
+	return !Near.ContainsByPredicate([&Place2D, Villager, MinDistance](const FCropoutGridItem& Item)
+	{
+		return Item.Entity != Villager && FVector2f::DistSquared(Item.Location, Place2D) < FMath::Square(MinDistance);
+	});
+}
+
+void UCropoutVillagerSubsystem::TakePlace(const FVector& Place, const FMassEntityHandle Villager, FCropoutPathRequestFragment& Request)
+{
+	ReleasePlace(Villager, Request);
+	Request.PlaceCell = Places.Add(FCropoutGridItem{Villager, FVector2f(FVector2D(Place.X, Place.Y))}, FBox::BuildAABB(Place, FVector::OneVector));
+	Request.bHasPlace = true;
+}
+
+void UCropoutVillagerSubsystem::ReleasePlace(const FMassEntityHandle Villager, FCropoutPathRequestFragment& Request)
+{
+	if (Request.bHasPlace)
+	{
+		Places.Remove(FCropoutGridItem{Villager}, Request.PlaceCell);
+		Request.bHasPlace = false;
+	}
 }
 
 TStatId UCropoutVillagerSubsystem::GetStatId() const
@@ -168,36 +200,53 @@ void UCropoutVillagerSubsystem::ApplyJob(FCropoutVillagerFragment& Villager, con
 	}
 }
 
-// The way of an order: player drags avatar onto an actor > BPI_Villager.Action on the avatar > CommandTo > here > the job and
-// the target are written to the entity > its StateTree is told to choose again. The actor's first tag names the job, as
-// in the original game ("Wood" on a tree, "Build" on a building site).
-void UCropoutVillagerSubsystem::SetSelectedVillager(AActor* Avatar)
-{
-	const ACropoutVillagerAvatar* Villager = Cast<ACropoutVillagerAvatar>(Avatar);
-	SelectedVillager = Villager ? Villager->GetEntity() : FMassEntityHandle();
-}
-
+// The way of an order: the player drags from a villager to a target > UCropoutSelectionSubsystem finds both and calls
+// CommandEntity for every selected villager > the job and the target are written to the entity > its StateTree is told to
+// choose again. The first label of the target names the job, as in the original game ("Wood" on a tree, "Build" on a site).
 void UCropoutVillagerSubsystem::CommandVillager(ACropoutVillagerAvatar* Avatar, AActor* Target)
 {
-	const FMassEntityManager* EntityManager = GetEntityManager();
-	if (!Avatar || !Target || Target->Tags.IsEmpty() || !EntityManager || !EntityManager->IsEntityActive(Avatar->GetEntity()))
+	if (!Avatar || !Target)
 	{
 		return;
 	}
-	const FName Job = Target->Tags[0];
-	if (!IsValidJob(Job))
-	{
-		return;
-	}
-
-	FCropoutVillagerFragment& Villager = FMassEntityView(*EntityManager, Avatar->GetEntity()).GetFragmentData<FCropoutVillagerFragment>();
-	ApplyJob(Villager, Job);
-	// Only a preference: Cropout Find Nearest Actor tries this target first, then falls back to the nearest one. A cursor
-	// stand-in passes on the interactable entity it shows.
+	// A cursor stand-in passes on the interactable entity it shows.
 	const UCropoutWorldSubsystem* WorldSubsystem = UWorld::GetSubsystem<UCropoutWorldSubsystem>(GetWorld());
 	const FMassEntityHandle Interactable = WorldSubsystem ? WorldSubsystem->GetProxyEntity(Target) : FMassEntityHandle();
-	Villager.CommandTarget = Interactable.IsSet() ? FCropoutTargetRef::FromEntity(Interactable) : FCropoutTargetRef::FromActor(Target);
-	NotifyJobChanged(Avatar->GetEntity());
+	CommandEntity(Avatar->GetEntity(), Interactable.IsSet() ? FCropoutTargetRef::FromEntity(Interactable) : FCropoutTargetRef::FromActor(Target));
+}
+
+FName UCropoutVillagerSubsystem::GetJobFor(const FCropoutTargetRef& Target) const
+{
+	FName Job;
+	if (Target.IsEntity())
+	{
+		const UCropoutWorldSubsystem* WorldSubsystem = UWorld::GetSubsystem<UCropoutWorldSubsystem>(GetWorld());
+		Job = WorldSubsystem ? WorldSubsystem->GetFirstLabel(Target.Entity) : NAME_None;
+	}
+	else if (const AActor* Actor = Target.GetActor())
+	{
+		Job = Actor->Tags.IsEmpty() ? NAME_None : Actor->Tags[0];
+	}
+	return IsValidJob(Job) ? Job : NAME_None;
+}
+
+void UCropoutVillagerSubsystem::CommandEntity(const FMassEntityHandle Entity, const FCropoutTargetRef& Target)
+{
+	const FMassEntityManager* EntityManager = GetEntityManager();
+	const FName Job = GetJobFor(Target);
+	if (Job.IsNone() || !EntityManager || !EntityManager->IsEntityActive(Entity))
+	{
+		return;
+	}
+	FCropoutVillagerFragment* Villager = FMassEntityView(*EntityManager, Entity).GetFragmentDataPtr<FCropoutVillagerFragment>();
+	if (!Villager)
+	{
+		return;
+	}
+	ApplyJob(*Villager, Job);
+	// Only a preference: Cropout Find Nearest Actor tries this target first, then falls back to the nearest one.
+	Villager->CommandTarget = Target;
+	NotifyJobChanged(Entity);
 }
 
 // Two things are needed to interrupt a Mass StateTree:
