@@ -66,27 +66,47 @@ public:
 	float TrappedEscapeRadius = 400.f;
 
 	/**
-	 * Distance between the places where villagers stand around a tree, a stone or the drop-off. Each villager takes a place
-	 * of its own as soon as it sets out. Smaller lets more work at one target, too small and they stand inside each other.
+	 * Diameter of the circle a villager takes up at a tree, a stone or the drop-off, and in a waiting line. A villager can work
+	 * if its circle fits between the others in the first row around the target. Smaller lets more work at one target, too
+	 * small and they stand inside each other.
 	 */
-	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "20", Units = "cm"))
+	UPROPERTY(Config, EditAnywhere, Category = "Work Access", meta = (ClampMin = "20", Units = "cm"))
 	float PlaceSpacing = 80.f;
 
-	/** Rows of places around a target. When all are taken, further villagers share places. */
-	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "1", ClampMax = "8"))
-	int32 PlaceRows = 3;
+	/** A villager that has to wait walks towards the end of the line and gets its spot at this distance: first come, first served. */
+	UPROPERTY(Config, EditAnywhere, Category = "Work Access", meta = (ClampMin = "50", Units = "cm"))
+	float WaitLineJoinDistance = 250.f;
 
-	/** How much farther a villager walks around the target for a place in the front row before it takes the next row. */
-	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0", Units = "cm"))
-	float PlaceRowDetour = 250.f;
+	/** How far a spot may be to the left or right of the line. */
+	UPROPERTY(Config, EditAnywhere, Category = "Work Access", meta = (ClampMin = "0", ClampMax = "40", Units = "cm"))
+	float WaitLineSideVariance = 16.f;
+
+	/** When the villager ahead has left its spot, the next one starts after a random time between these two. */
+	UPROPERTY(Config, EditAnywhere, Category = "Work Access", meta = (ClampMin = "0", Units = "s"))
+	float WaitLineStartDelayMin = 0.15f;
+
+	UPROPERTY(Config, EditAnywhere, Category = "Work Access", meta = (ClampMin = "0", Units = "s"))
+	float WaitLineStartDelayMax = 0.8f;
+
+	/**
+	 * Off: a villager works at the target the player gave it until that is used up or finished, however long the line is.
+	 * On: it does so for the first trip. Before each later trip it checks its target: if it would have to wait there, it takes the
+	 * nearest free target of the same kind instead, or the one with the shortest line. When its own is free again, it comes back.
+	 */
+	UPROPERTY(Config, EditAnywhere, Category = "Work Access")
+	bool bLeaveBusyTargetAfterFirstTrip = false;
+
+	/** Speed while moving up in the line, as part of the normal walking speed. */
+	UPROPERTY(Config, EditAnywhere, Category = "Work Access", meta = (ClampMin = "0.1", ClampMax = "2"))
+	float WaitLineSpeedScale = 0.7f;
 
 	/** A walking villager that does not get ahead for this long is blocked, usually by others that avoid it. */
 	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0.5", Units = "s"))
 	float BlockedTime = 1.5f;
 
 	/**
-	 * A blocked villager this close to its goal has arrived: when many work at one tree they cannot all stand at the same
-	 * point. Farther away it searches a new path.
+	 * A blocked villager this close to its goal has arrived; farther away it searches a new path. Not for work slots and
+	 * waiting lines: these have to be reached.
 	 */
 	UPROPERTY(Config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0", Units = "cm"))
 	float BlockedArrivalDistance = 200.f;

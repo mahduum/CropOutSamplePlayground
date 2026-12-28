@@ -95,6 +95,7 @@ struct FCropoutTargetRef
 	bool IsEntity() const { return Entity.IsSet(); }
 	AActor* GetActor() const { return Actor.Get(); }
 	void Reset() { *this = FCropoutTargetRef(); }
+	bool operator==(const FCropoutTargetRef& Other) const { return Entity == Other.Entity && Actor == Other.Actor; }
 };
 
 /**
@@ -120,9 +121,16 @@ struct FCropoutVillagerFragment : public FMassFragment
 	UPROPERTY(VisibleAnywhere, Category = "Cropout")
 	FName Job;
 
-	/** What the player sent the villager to. Used once by the next target search. */
+	/**
+	 * What the player sent the villager to. The villager comes back to it after every delivery, until it is used up or finished
+	 * or the player gives another order.
+	 */
 	UPROPERTY(VisibleAnywhere, Category = "Cropout")
 	FCropoutTargetRef CommandTarget;
+
+	/** It has taken something from CommandTarget at least once. See UCropoutMassSettings::bLeaveBusyTargetAfterFirstTrip. */
+	UPROPERTY(VisibleAnywhere, Category = "Cropout")
+	bool bCommandTripDone = false;
 
 	UPROPERTY(VisibleAnywhere, Category = "Cropout")
 	FCropoutTargetRef WorkTarget;
@@ -150,6 +158,18 @@ struct FCropoutVillagerFragment : public FMassFragment
 	void SetTarget(const ECropoutVillagerTarget Slot, const FCropoutTargetRef& Target)
 	{
 		(Slot == ECropoutVillagerTarget::Work ? WorkTarget : DropOffTarget) = Target;
+	}
+
+	void SetCommand(const FCropoutTargetRef& Target)
+	{
+		CommandTarget = Target;
+		bCommandTripDone = false;
+	}
+
+	/** Call when something was taken from the work target. */
+	void NoteTripDone()
+	{
+		bCommandTripDone |= WorkTarget == CommandTarget;
 	}
 
 	void ClearCarried()

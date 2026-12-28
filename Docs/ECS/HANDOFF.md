@@ -2,9 +2,9 @@
 
 ## Status, 2026-12-28 (read first; newer than the rest of this file)
 
-Stage 4 is committed (`1b93522`). In the working tree, not committed: click and box selection, avoidance, and fixes for frozen
-villagers and wobbling plants. Read `Selection-Avoidance.md`. Next: draw calls (item 8 of `Stage4-Plan.md`), then the known
-limits, then measure 5,000 to 10,000.
+Committed: stage 4 (`1b93522`), then selection, avoidance and fixes (`2b45428`, `Selection-Avoidance.md`). In the working tree, not
+committed: work slots, waiting lines and access points, read `Work-Access.md`. Next: draw calls (item 8 of `Stage4-Plan.md`), then
+the known limits, then measure 5,000 to 10,000.
 
 ## Status, 2026-12-21
 

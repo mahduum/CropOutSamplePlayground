@@ -13,6 +13,7 @@
 //     Idle      always possible       Walk (Find Wander Location) > Nap, or Recover (teleport) if there is no path
 //     Back To Idle   Set Job Idle, when nothing is left to do for the job
 //     Retry          short Wait, so that a failure cannot repeat every frame
+//   Every Walk to a target has a sibling Wait In Line: all work slots taken > stand in line > Walk (CropoutWorkAccess.h).
 //   A finished cycle returns to Root. After gathering, Is Carrying is true, so Deliver wins: no explicit "next step".
 //
 //   Every "Walk" state has two tasks: one of our finders, which writes the destination into the villager's path request
@@ -38,6 +39,7 @@
 
 #include "Mass/CropoutInteractableTypes.h"
 #include "Mass/CropoutMassTypes.h"
+#include "Mass/CropoutWorkAccess.h"
 #include "MassMovementTypes.h"
 #include "MassStateTreeTypes.h"
 #include "Templates/SubclassOf.h"
@@ -122,6 +124,29 @@ protected:
 	TStateTreeExternalDataHandle<FCropoutVillagerFragment> VillagerHandle;
 };
 
+USTRUCT()
+struct FCropoutMustWaitConditionInstanceData
+{
+	GENERATED_BODY()
+};
+
+/** All work slots of the target are taken, or others are already waiting. For the transition from Walk to Wait In Line. */
+USTRUCT(meta = (DisplayName = "Cropout Must Wait In Line"))
+struct FCropoutMustWaitCondition : public FMassStateTreeConditionBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutMustWaitConditionInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual bool Link(FStateTreeLinker& Linker) override;
+	virtual void GetDependencies(UE::MassBehavior::FStateTreeDependencyBuilder& Builder) const override;
+	virtual bool TestCondition(FStateTreeExecutionContext& Context) const override;
+
+	TStateTreeExternalDataHandle<FCropoutAccessFragment> AccessHandle;
+};
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Tasks
 // ---------------------------------------------------------------------------------------------------------------------
@@ -154,6 +179,12 @@ protected:
 	/** Stops moving and turns to FaceLocation, if set. */
 	void Stand(FStateTreeExecutionContext& Context, const TOptional<FVector>& FaceLocation = {}) const;
 
+	/** Stands at work: turned as the villager's work slot says. */
+	void StandAtWork(FStateTreeExecutionContext& Context, const FVector& TargetLocation) const;
+
+	/** Gives back the work slot, or the spot in a line. */
+	void LeaveWork(FStateTreeExecutionContext& Context) const;
+
 	/** Writes the destination for the next Cropout Walk. */
 	void SetDestination(FStateTreeExecutionContext& Context, const FVector& Destination) const;
 
@@ -172,24 +203,8 @@ protected:
 	TStateTreeExternalDataHandle<UCropoutVillagerSubsystem> VillagerSubsystemHandle;
 	TStateTreeExternalDataHandle<UCropoutWorldSubsystem> WorldSubsystemHandle;
 	TStateTreeExternalDataHandle<FCropoutPathRequestFragment> PathRequestHandle;
-};
-
-/** Where to stand next to a target. */
-USTRUCT()
-struct FCropoutApproachSettings
-{
-	GENERATED_BODY()
-
-	/** Measure Distance from the edge of the target's footprint (buildings) instead of its center (trees, crops). */
-	UPROPERTY(EditAnywhere, Category = Parameter)
-	bool bFromBounds = false;
-
-	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0", Units = "cm"))
-	float Distance = 100.f;
-
-	/** Directions tried around the target, starting on the villager's side. */
-	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "1", ClampMax = "32"))
-	int32 NumDirections = 8;
+	TStateTreeExternalDataHandle<FCropoutAccessFragment> AccessHandle;
+	TStateTreeExternalDataHandle<UCropoutWorkAccessSubsystem> WorkAccessHandle;
 };
 
 USTRUCT()
@@ -230,13 +245,21 @@ struct FCropoutFindNearestActorInstanceData
 	UPROPERTY(EditAnywhere, Category = Parameter)
 	FCropoutApproachSettings Approach;
 
-	/** Candidates tried per tag, nearest first. A candidate fails if no point next to it is reachable. */
+	/**
+	 * How many targets per tag are looked at, nearest first, for one where nobody waits. If there is none among them, the one with
+	 * the shortest line is taken.
+	 */
 	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "1"))
-	int32 MaxPathTests = 16;
+	int32 MaxCandidates = 128;
 };
 
 /**
- * Finds the nearest target that can be reached. Put it on a parent state: it keeps running, or fails if there is none.
+ * Finds a target that can be reached:
+ *   1. what the player ordered, on every trip until it is used up or finished, even if the villager has to wait there
+ *      (unless bLeaveBusyTargetAfterFirstTrip in the project settings lets it go elsewhere)
+ *   2. the nearest one where nobody waits and a work slot is free
+ *   3. the one with the shortest line, the nearest of these
+ * Put it on a parent state: it keeps running, or fails if there is none.
  * On the parent (Collect) and not on a child (Walk) because a failing parent task rejects the whole branch at once, and
  * because the children then only deal with a target that exists. Replaces the EQS queries and BTT_FindNearestOfClass.
  * Entities come from the spatial grid of UCropoutWorldSubsystem; "reachable" means "in the same NavMesh region", no path
@@ -269,12 +292,13 @@ struct FCropoutFindApproachLocationInstanceData
 };
 
 /**
- * Reachable point next to the remembered target, as destination for Cropout Walk (place it before Walk in the same state).
+ * Takes a work slot at the remembered target, as destination for Cropout Walk (place it before Walk in the same state).
+ * Fails if none is free. Then Cropout Must Wait In Line is true, and the tree goes to the state Wait In Line.
  * It returns Running, although its work is done at once: a task that returns Succeeded completes the whole state, and the
  * villager would never start to walk. Walk is the task that completes the state.
  * Bridge pieces are approached only from the side of the finished part, so nobody builds from the far shore.
  */
-USTRUCT(meta = (DisplayName = "Cropout Find Approach Location"))
+USTRUCT(meta = (DisplayName = "Cropout Take Work Slot"))
 struct FCropoutFindApproachLocationTask : public FCropoutVillagerTaskBase
 {
 	GENERATED_BODY()
@@ -286,6 +310,48 @@ struct FCropoutFindApproachLocationTask : public FCropoutVillagerTaskBase
 protected:
 	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
 	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+};
+
+USTRUCT()
+struct FCropoutWaitInLineInstanceData
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	ECropoutVillagerTarget Slot = ECropoutVillagerTarget::Work;
+
+	/** The same as in Cropout Take Work Slot. */
+	UPROPERTY(EditAnywhere, Category = Parameter)
+	FCropoutApproachSettings Approach;
+
+	/** How often the villager looks up while nothing happens. What matters wakes it at once. */
+	UPROPERTY(EditAnywhere, Category = Parameter, meta = (ClampMin = "0.1", Units = "s"))
+	float CheckInterval = 0.5f;
+
+	/** Number of the walk this task has already reacted to by standing still. */
+	UPROPERTY()
+	int32 StoodSerial = INDEX_NONE;
+
+	UPROPERTY()
+	FVector LineEnd = FVector::ZeroVector;
+};
+
+/**
+ * Walks to the end of the waiting line of the target, takes a spot and stands there. UCropoutWaitLineProcessor moves the
+ * villager up. Succeeds when it has got a work slot (go to Walk), fails if there is nothing to wait for any more.
+ */
+USTRUCT(meta = (DisplayName = "Cropout Wait In Line"))
+struct FCropoutWaitInLineTask : public FCropoutVillagerTaskBase
+{
+	GENERATED_BODY()
+
+	using FInstanceDataType = FCropoutWaitInLineInstanceData;
+
+protected:
+	virtual const UStruct* GetInstanceDataType() const override { return FInstanceDataType::StaticStruct(); }
+	virtual EStateTreeRunStatus EnterState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
+	virtual EStateTreeRunStatus Tick(FStateTreeExecutionContext& Context, const float DeltaTime) const override;
+	virtual void ExitState(FStateTreeExecutionContext& Context, const FStateTreeTransitionResult& Transition) const override;
 };
 
 USTRUCT()
@@ -353,6 +419,10 @@ struct FCropoutWalkInstanceData
 	/** Number of this task's request, to recognize it in the fragment. */
 	UPROPERTY()
 	uint16 Serial = 0;
+
+	/** How often the path ended next to the work slot instead of on it. */
+	UPROPERTY()
+	uint8 Corrections = 0;
 };
 
 /**

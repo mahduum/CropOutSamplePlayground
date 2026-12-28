@@ -196,6 +196,7 @@ void UCropoutVillagerSubsystem::ApplyJob(FCropoutVillagerFragment& Villager, con
 		Villager.Job = Job;
 		Villager.WorkTarget.Reset();
 		Villager.DropOffTarget.Reset();
+		Villager.SetCommand(FCropoutTargetRef()); // it belonged to the old job
 		Villager.ClearCarried();
 	}
 }
@@ -244,8 +245,8 @@ void UCropoutVillagerSubsystem::CommandEntity(const FMassEntityHandle Entity, co
 		return;
 	}
 	ApplyJob(*Villager, Job);
-	// Only a preference: Cropout Find Nearest Actor tries this target first, then falls back to the nearest one.
-	Villager->CommandTarget = Target;
+	// Cropout Find Nearest Target comes back to it until it is used up, and only then chooses by itself.
+	Villager->SetCommand(Target);
 	NotifyJobChanged(Entity);
 }
 

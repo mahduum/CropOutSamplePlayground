@@ -76,6 +76,10 @@ struct FCropoutPathRequestFragment : public FMassFragment
 	UPROPERTY()
 	float EndDistance = 20.f;
 
+	/** Blocked by others this close to the destination counts as arrived. Negative: the project setting. */
+	UPROPERTY()
+	float ArrivalDistance = -1.f;
+
 	UPROPERTY()
 	float CorridorWidth = 600.f;
 

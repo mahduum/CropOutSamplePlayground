@@ -105,7 +105,8 @@ void UCropoutPathRequestProcessor::Execute(FMassEntityManager& EntityManager, FM
 			}
 
 			// Already there: no move. An empty short path counts as done, the Walk task succeeds when it is woken.
-			if (FVector::Dist2D(Start, Request.Destination) <= FMath::Max(Request.EndDistance, Radii[It].Radius))
+			const float NearEnough = Request.ArrivalDistance >= 0.f ? Request.ArrivalDistance : Radii[It].Radius;
+			if (FVector::Dist2D(Start, Request.Destination) <= FMath::Max(Request.EndDistance, NearEnough))
 			{
 				ShortPath.Reset();
 				Request.State = ECropoutPathState::Following;
@@ -251,7 +252,7 @@ void UCropoutPathContinueProcessor::Execute(FMassEntityManager& EntityManager, F
 					continue;
 				}
 				Request.BlockedSeconds = 0.f;
-				if (FVector::Dist2D(Location, Request.Destination) <= ArrivalDistance)
+				if (FVector::Dist2D(Location, Request.Destination) <= (Request.ArrivalDistance >= 0.f ? Request.ArrivalDistance : ArrivalDistance))
 				{
 					ShortPath.bPartialResult = false;
 					ShortPath.bDone = true; // the Walk task succeeds

@@ -10,6 +10,7 @@
 #include "Mass/CropoutMassSettings.h"
 #include "Mass/CropoutMassTypes.h"
 #include "Mass/CropoutVillagerSubsystem.h"
+#include "Mass/CropoutWorkAccess.h"
 #include "MassCommonFragments.h"
 #include "MassEntityManager.h"
 #include "MassEntitySubsystem.h"
@@ -149,6 +150,7 @@ void UCropoutWorldSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 		for (const UScriptStruct* KindTag : KindTags)
 		{
 			KindArchetypes.Add(EntityManager->CreateArchetype({FTransformFragment::StaticStruct(), FCropoutInteractableFragment::StaticStruct(),
+				FCropoutWorkSlotsFragment::StaticStruct(), FCropoutWaitLineFragment::StaticStruct(),
 				FCropoutTimerFragment::StaticStruct(), FCropoutGridCellFragment::StaticStruct(), FCropoutInteractableTag::StaticStruct(), KindTag}));
 		}
 	}
@@ -457,6 +459,14 @@ FMassEntityHandle UCropoutWorldSubsystem::CreateInteractable(const int32 TypeInd
 
 	FMassArchetypeSharedFragmentValues SharedValues;
 	SharedValues.Add(TypeFragments[TypeIndex]);
+	// Places set by a designer in the Blueprint. Types that have some become archetypes of their own.
+	if (UCropoutWorkAccessSubsystem* WorkAccess = UWorld::GetSubsystem<UCropoutWorkAccessSubsystem>(GetWorld()))
+	{
+		if (const FConstSharedStruct AccessPoints = WorkAccess->FindAccessPoints(TypeClasses[TypeIndex].Get()); AccessPoints.IsValid())
+		{
+			SharedValues.Add(AccessPoints);
+		}
+	}
 	SharedValues.Sort();
 	const FMassEntityHandle Entity = EntityManager->CreateEntity(KindArchetypes[KindIndex], SharedValues);
 	if (const UScriptStruct* Tag = StateTag(State))
@@ -470,6 +480,7 @@ FMassEntityHandle UCropoutWorldSubsystem::CreateInteractable(const int32 TypeInd
 	Data.Progress = Progress;
 	Data.Amount = Amount;
 	Data.State = static_cast<uint8>(State);
+	UCropoutWorkAccessSubsystem::InitializeSlots(*EntityManager, Entity, Transform);
 	ShowMesh(Type, Data, Transform, Shown);
 	// The grid processor puts it in the grid of its type and state (it has no FCropoutInGridTag yet).
 

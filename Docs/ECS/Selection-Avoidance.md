@@ -29,11 +29,9 @@ edge pushes them away from their work. Two additions in `CropoutNavigation.cpp` 
   away they get a new path, and after some tries the walk fails and the villager decides again.
   Settings: Navigation > Blocked Time, Blocked Arrival Distance, Blocked Max Retries.
 
-**Places at the target.** Avoidance lets go near a goal, so villagers with the same goal end up inside each other. Until now all
-that came from one side got the same point. `FindFreePlace` (`CropoutVillagerTasks.cpp`) now gives each its own place around the
-target, in rows. The place is taken when the villager sets out (`UCropoutVillagerSubsystem::TakePlace`) and held until it takes
-another one or is destroyed. When all rows are full, villagers share. Settings: Navigation > Place Spacing, Place Rows, Place Row
-Detour. This is a base fix; a fuller design for work access points is planned.
+**Places at the target.** Avoidance lets go near a goal, so villagers with the same goal end up inside each other. Therefore each has
+a place of its own, taken when it sets out. The first version of this (`FindFreePlace`, up to three rows) was replaced by work
+slots and waiting lines, see `Work-Access.md`. The table is from that first version.
 
 | Neighbours closer than 60 cm per villager, 63 villagers, 24 s, one run each | same point | own places |
 |---|---|---|

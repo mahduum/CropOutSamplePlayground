@@ -1,6 +1,7 @@
 #include "Mass/CropoutVillagerTrait.h"
 #include "Mass/CropoutNavigation.h"
 #include "Mass/CropoutVillagerProcessors.h"
+#include "Mass/CropoutWorkAccess.h"
 #include "Mass/EntityFragments.h"
 #include "MassActorSubsystem.h"
 #include "MassEntityTemplateRegistry.h"
@@ -19,6 +20,8 @@ void UCropoutVillagerTrait::BuildTemplate(FMassEntityTemplateBuildContext& Build
 	BuildContext.AddFragment<FCropoutVillagerVisualFragment>();
 	// Where it wants to walk. Answered by UCropoutPathRequestProcessor, see CropoutNavigation.h.
 	BuildContext.AddFragment<FCropoutPathRequestFragment>();
+	// Its work slot or its spot in a waiting line, see CropoutWorkAccess.h.
+	BuildContext.AddFragment<FCropoutAccessFragment>();
 	// Its place in the grid the player selects villagers with.
 	BuildContext.AddFragment<FCropoutVillagerGridCellFragment>();
 
