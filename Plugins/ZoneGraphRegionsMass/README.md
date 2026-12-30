@@ -15,5 +15,7 @@ Properties of type `FMassZoneGraphTargetLocation` or `FZoneGraphLaneHandle` dire
 
 ## Limits
 
+See *Planned* in the README of ZoneGraph Regions for what is decided about these.
+
 - A wait slot of MassCrowd is given up when its region is rebuilt; the agent goes on standing there, but another may be sent to the same place.
 - Lane handles that Mass replication sends to clients are not updated.

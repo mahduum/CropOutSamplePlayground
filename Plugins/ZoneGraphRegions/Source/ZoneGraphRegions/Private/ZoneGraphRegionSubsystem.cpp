@@ -1,5 +1,8 @@
 #include "ZoneGraphRegionSubsystem.h"
+#include "Engine/Level.h"
+#include "Engine/LevelStreaming.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "UObject/UObjectGlobals.h"
 #include "ZoneGraphQuery.h"
@@ -7,6 +10,7 @@
 #include "ZoneGraphRegionsSettings.h"
 #include "ZoneGraphSettings.h"
 #include "ZoneGraphSubsystem.h"
+#include "ZoneRoadLevelData.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(ZoneGraphRegionSubsystem)
 
@@ -14,6 +18,17 @@ namespace UE::ZoneGraphRegions
 {
 /** The ZoneGraph subsystem stops the game when a slot was used 65,534 times. A slot is given up before. */
 constexpr uint16 MaxSlotGeneration = 65000;
+
+/** @return identity of a level at its place, the same in every session, in PIE and in a packaged game. */
+static FGuid GetLevelId(const ULevel& Level)
+{
+	// A streamed copy has a package name of its own, but remembers the one it was loaded from
+	const UPackage* Package = Level.GetPackage();
+	const FString Loaded = Package->GetLoadedPath().GetPackageName();
+	const FString Name = UWorld::RemovePIEPrefix(Loaded.IsEmpty() ? Package->GetName() : Loaded);
+	const ULevelStreaming* Streaming = Level.IsPersistentLevel() ? nullptr : ULevelStreaming::FindStreamingLevel(&Level);
+	return FZoneRoadNetwork::GetPlacedSource(FGuid::NewDeterministicGuid(Name), Streaming ? Streaming->LevelTransform : FTransform::Identity);
+}
 }
 
 EZoneLaneFate FZoneGraphRegionPublish::FindLane(const FZoneGraphLaneHandle OldLane, FZoneGraphLaneHandle& OutLane) const
@@ -77,6 +92,8 @@ void UZoneGraphRegionSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	// The only moment in a frame at which no processor and no tick reads the graph. It also comes while the game is paused.
 	TickStartHandle = FWorldDelegates::OnWorldTickStart.AddUObject(this, &UZoneGraphRegionSubsystem::OnWorldTickStart);
 
+	LevelAddedHandle = FWorldDelegates::LevelAddedToWorld.AddUObject(this, &UZoneGraphRegionSubsystem::OnLevelAdded);
+
 #if WITH_EDITOR
 	PreSettingsChangedHandle = FCoreUObjectDelegates::OnPreObjectPropertyChanged.AddUObject(this, &UZoneGraphRegionSubsystem::OnPreSettingsChanged);
 	SettingsChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddUObject(this, &UZoneGraphRegionSubsystem::OnSettingsChanged);
@@ -86,6 +103,7 @@ void UZoneGraphRegionSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void UZoneGraphRegionSubsystem::Deinitialize()
 {
 	FWorldDelegates::OnWorldTickStart.Remove(TickStartHandle);
+	FWorldDelegates::LevelAddedToWorld.Remove(LevelAddedHandle);
 #if WITH_EDITOR
 	FCoreUObjectDelegates::OnPreObjectPropertyChanged.Remove(PreSettingsChangedHandle);
 	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(SettingsChangedHandle);
@@ -98,6 +116,162 @@ void UZoneGraphRegionSubsystem::Deinitialize()
 		Task = {};
 	}
 	Super::Deinitialize();
+}
+
+void UZoneGraphRegionSubsystem::OnWorldBeginPlay(UWorld& InWorld)
+{
+	Super::OnWorldBeginPlay(InWorld);
+
+	AddRoadsOfVisibleLevels();
+	if (!WaitingGraphs.IsEmpty() || Network.HasChanges())
+	{
+		Flush(); // before the actors begin play, so that nothing starts on lanes that are about to be replaced
+	}
+}
+
+void UZoneGraphRegionSubsystem::OnLevelAdded(ULevel* Level, UWorld* World)
+{
+	if (World != GetWorld() || !Level || !World->HasBegunPlay())
+	{
+		return;
+	}
+	AddLevelRoads(*Level);
+}
+
+void UZoneGraphRegionSubsystem::AddRoadsOfVisibleLevels()
+{
+	for (const ULevel* Level : GetWorld()->GetLevels())
+	{
+		if (Level && (Level->IsPersistentLevel() || Level->bIsVisible))
+		{
+			AddLevelRoads(*Level);
+		}
+	}
+}
+
+void UZoneGraphRegionSubsystem::AddLevelRoads(const ULevel& Level)
+{
+	if (!GetDefault<UZoneGraphRegionsSettings>()->bUseLevelRoads)
+	{
+		return;
+	}
+	const FGuid LevelId = UE::ZoneGraphRegions::GetLevelId(Level);
+	const AZoneRoadLevelData* Data = nullptr;
+	for (const AActor* Actor : Level.Actors)
+	{
+		Data = Data ? Data : Cast<AZoneRoadLevelData>(Actor);
+	}
+	if (!Data)
+	{
+		Network.AddLevelRoads(FZoneRoadNetwork(), FTransform::Identity, LevelId); // known as a level without roads
+		return;
+	}
+
+	const FTransform& Transform = Data->GetActorTransform();
+	for (const TPair<FZoneRoadId, FZoneRoad>& Road : Data->GetRoads().GetRoads())
+	{
+		FLevelRoad& Known = LevelRoads.FindOrAdd(FZoneRoadNetwork::GetPlacedSource(Road.Value.Source, Transform));
+		if (Known.Data.IsValid() && Known.Data != Data)
+		{
+			UE_LOGF(LogZoneGraphRegions, Warning, "Roads of '%ls' are left out, because they have the same ids as those of '%ls'. If one level is a copy of the other, build ZoneGraph in the copy and save it.",
+				*Level.GetPathName(), *Known.Data->GetPathName());
+			break;
+		}
+		Known.Data = Data;
+		const TSoftObjectPtr<AActor>* Actor = Data->GetRoadActors().Find(Road.Value.Source);
+		Known.Actor = Actor ? Actor->Get() : nullptr;
+	}
+	Network.AddLevelRoads(Data->GetRoads(), Transform, LevelId);
+
+	for (AActor* Actor : Level.Actors)
+	{
+		AZoneGraphData* Graph = Cast<AZoneGraphData>(Actor);
+		if (Graph && !Graph->IsA<AZoneGraphRegionData>())
+		{
+			WaitingGraphs.AddUnique(Graph);
+		}
+	}
+}
+
+bool UZoneGraphRegionSubsystem::AddLane(const FZoneRoadId Road, const EZoneRoadSide Side, const double From, const double To, const FZoneRoadConnectOptions& Options)
+{
+	const FZoneRoad* Found = Network.FindRoad(Road);
+	if (!Found || Found->Type != EZoneRoadType::Road)
+	{
+		return false;
+	}
+	TArray<FVector> Places;
+	for (const FZoneRoadPoint& Point : Found->Points)
+	{
+		Places.Add(Point.Position);
+	}
+	FZoneRoadStretch Stretch;
+	Stretch.Road = Road;
+	Stretch.Side = Side;
+	Stretch.From = From;
+	Stretch.To = To;
+	FZoneRoadPlan Plan = FZoneRoadPlanner(Network, Places, Options).MakeLanePlan(MakeArrayView(&Stretch, 1), Found->Profile);
+	FZoneRoadPlanner::BuildPreview(Plan); // finds lanes that would lead nowhere
+	return ApplyPlan(Plan);
+}
+
+bool UZoneGraphRegionSubsystem::RemoveLane(const FZoneRoadId Road, const int32 LaneId, const double From, const double To, const FZoneRoadConnectOptions& Options)
+{
+	const FZoneRoad* Found = Network.FindRoad(Road);
+	if (!Found || Found->Type != EZoneRoadType::Road)
+	{
+		return false;
+	}
+	TArray<FVector> Places;
+	for (const FZoneRoadPoint& Point : Found->Points)
+	{
+		Places.Add(Point.Position);
+	}
+	return ApplyPlan(FZoneRoadPlanner(Network, Places, Options).MakeLaneRemoval(Road, LaneId, From, To));
+}
+
+bool UZoneGraphRegionSubsystem::RemoveRoadPart(const FZoneRoadId Road, const double From, const double To, const FZoneRoadConnectOptions& Options)
+{
+	const FZoneRoad* Found = Network.FindRoad(Road);
+	if (!Found || Found->Type != EZoneRoadType::Road)
+	{
+		return false;
+	}
+	TArray<FVector> Places;
+	for (const FZoneRoadPoint& Point : Found->Points)
+	{
+		Places.Add(Point.Position);
+	}
+	return ApplyPlan(FZoneRoadPlanner(Network, Places, Options).MakeRemoval(Road, From, To));
+}
+
+bool UZoneGraphRegionSubsystem::IsLevelRoad(const FZoneRoadId Road) const
+{
+	const FZoneRoad* Found = Network.FindRoad(Road);
+	return Found && Found->Source.IsValid();
+}
+
+AActor* UZoneGraphRegionSubsystem::GetRoadActor(const FZoneRoadId Road) const
+{
+	const FZoneRoad* Found = Network.FindRoad(Road);
+	const FLevelRoad* LevelRoad = Found ? LevelRoads.Find(Found->Source) : nullptr;
+	return LevelRoad ? LevelRoad->Actor.Get() : nullptr;
+}
+
+TArray<FZoneRoadId> UZoneGraphRegionSubsystem::FindRoadsOfActor(const AActor* Actor) const
+{
+	TArray<FZoneRoadId> Result;
+	if (Actor)
+	{
+		for (const TPair<FGuid, FLevelRoad>& Road : LevelRoads)
+		{
+			if (Road.Value.Actor == Actor)
+			{
+				Result.Append(Network.FindRoadsOfSource(Road.Key));
+			}
+		}
+	}
+	return Result;
 }
 
 #if WITH_EDITOR
@@ -152,6 +326,11 @@ void UZoneGraphRegionSubsystem::SetNetwork(const FZoneRoadNetwork& NewNetwork)
 	Network = NewNetwork;
 	Network.MarkAllChanged();
 	Network.MarkChanged(OldRoads);
+
+	if (GetWorld()->HasBegunPlay())
+	{
+		AddRoadsOfVisibleLevels();
+	}
 }
 
 void UZoneGraphRegionSubsystem::OnWorldTickStart(UWorld* World, ELevelTick TickType, float DeltaSeconds)
@@ -170,7 +349,7 @@ void UZoneGraphRegionSubsystem::OnWorldTickStart(UWorld* World, ELevelTick TickT
 		Task = {};
 		Publish(MoveTemp(Result));
 	}
-	if (bRebuildAll || Network.HasChanges())
+	if (NeedsBuild())
 	{
 		StartBuild();
 	}
@@ -187,6 +366,8 @@ void UZoneGraphRegionSubsystem::StartBuild()
 	FZoneGraphRegionBuildInput Input = FZoneGraphRegionBuildInput::Take(Network);
 	Input.bRebuildAll = bRebuildAll;
 	bRebuildAll = false;
+	ReplacedGraphs = MoveTemp(WaitingGraphs);
+	WaitingGraphs.Reset();
 	Task = UE::Tasks::Launch(TEXT("ZoneGraphRegions.Build"), [this, Input = MoveTemp(Input)] { return Builder.Build(Input); });
 }
 
@@ -239,7 +420,8 @@ void UZoneGraphRegionSubsystem::Publish(FZoneGraphRegionBuildResult&& Result)
 	LastBuildStats = Result.Stats;
 	UWorld* World = GetWorld();
 	UZoneGraphSubsystem* ZoneGraph = UWorld::GetSubsystem<UZoneGraphSubsystem>(World);
-	if (Result.Regions.IsEmpty() || !ZoneGraph)
+	ReplacedGraphs.RemoveAll([](const TWeakObjectPtr<AZoneGraphData>& Graph) { return !Graph.IsValid() || !Graph->IsRegistered(); });
+	if ((Result.Regions.IsEmpty() && ReplacedGraphs.IsEmpty()) || !ZoneGraph)
 	{
 		return;
 	}
@@ -272,6 +454,23 @@ void UZoneGraphRegionSubsystem::Publish(FZoneGraphRegionBuildResult&& Result)
 		Region.Table = FZoneGraphRegionTable();
 		RemoveRegionData(*ZoneGraph, Region, Built.Storage.Lanes.IsEmpty());
 	}
+
+	// The graphs from the editor go at the same moment. Their lanes have no keys, so they count as removed and agents look for the nearest new lane.
+	for (const TWeakObjectPtr<AZoneGraphData>& Graph : ReplacedGraphs)
+	{
+		FZoneGraphStorage& Storage = Graph->GetStorageMutable();
+		FZoneGraphRegionSwap& Swap = Event.Swaps.AddDefaulted_GetRef();
+		Swap.OldHandle = Storage.DataHandle;
+		for (const FZoneLaneData& Lane : Storage.Lanes)
+		{
+			Swap.OldTable.LaneTags.Add(Lane.Tags);
+		}
+		Event.SwapOfOldHandle.Add(Swap.OldHandle, Event.Swaps.Num() - 1);
+		ZoneGraph->UnregisterZoneGraphData(*Graph);
+		Storage.DataHandle.Reset();
+		Graph->UpdateDrawing();
+	}
+	ReplacedGraphs.Reset();
 
 	const bool bDraw = GetDefault<UZoneGraphRegionsSettings>()->bDrawRegions;
 	for (int32 Index = 0; Index < Result.Regions.Num(); ++Index)

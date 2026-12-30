@@ -364,7 +364,7 @@ bool FZoneGraphRegionAgentsTest::RunTest(const FString& Parameters)
 			const TArray<FZoneRoadId> Roads = Agents.GetIds(EZoneRoadType::Road);
 			const FZoneRoadId Road = Roads[Agents.Random.RandHelper(Roads.Num())];
 			TArray<FZoneRoadPoint> Points = Regions.GetNetwork().FindRoad(Road)->Points;
-			switch (Agents.Random.RandHelper(8))
+			switch (Agents.Random.RandHelper(10))
 			{
 			case 0: // bend
 				Points[0].OutControl.Z += Agents.Random.FRandRange(-100.0f, 100.0f);
@@ -398,6 +398,12 @@ bool FZoneGraphRegionAgentsTest::RunTest(const FString& Parameters)
 				Regions.SetLaneClosed(Lane, Agents.Random.RandHelper(2) == 0);
 				break;
 			}
+			case 7: // one more lane, for part of the road or all of it
+				Regions.AddLane(Road, Agents.Random.RandHelper(2) == 0 ? EZoneRoadSide::Left : EZoneRoadSide::Right, 0.0, Agents.Random.FRandRange(800.0f, 6000.0f), FZoneRoadConnectOptions());
+				break;
+			case 8:
+				Regions.RemoveLane(Road, Agents.Random.RandHelper(6), 0.0, Agents.Random.FRandRange(800.0f, 6000.0f), FZoneRoadConnectOptions());
+				break;
 			case 6: // from the far end, so all lanes turn around
 				Regions.SetRoadPoints(Road, MakeStraight(Points.Last().Position, Points[0].Position));
 				break;

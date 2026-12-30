@@ -179,6 +179,11 @@ FZoneGraphRegionBuildInput FZoneGraphRegionBuildInput::Take(FZoneRoadNetwork& Ne
 	{
 		Input.Profiles.Add(Profile.ID, Profile);
 	}
+	for (const TPair<FGuid, FZoneRoadProfile>& Made : Network.GetMadeProfiles())
+	{
+		Input.Profiles.Add(Made.Key, Made.Value.Profile);
+		Input.LaneIds.Add(Made.Key, Made.Value.LaneIds);
+	}
 	const FZoneGraphBuildSettings& BuildSettings = GraphSettings.GetBuildSettings();
 	Input.LaneConnectionMask = BuildSettings.LaneConnectionMask;
 	Input.SnapDistance = BuildSettings.ConnectionSnapDistance;
@@ -188,6 +193,7 @@ FZoneGraphRegionBuildInput FZoneGraphRegionBuildInput::Take(FZoneRoadNetwork& Ne
 	Input.PortalTag = Settings.PortalTag;
 	Input.RegionSize = Settings.RegionSize;
 	Input.PortalLength = Settings.PortalLength;
+	Input.bLanesToUnusedOpenings = Settings.bLanesToUnusedOpenings;
 	return Input;
 }
 
@@ -279,6 +285,7 @@ bool FZoneGraphRegionBuilder::FindBestMatch(const FZoneGraphRegionBuildInput& In
 		return false;
 	}
 	const bool bSymmetrical = UE::ZoneGraphRegions::IsMirrorSymmetrical(*Profile);
+	const auto IsMade = [&Input](const FGuid& Id) { return Input.LaneIds.Contains(Id); };
 
 	bool bFound = false;
 	int64 BestDistance = 0;
@@ -288,7 +295,8 @@ bool FZoneGraphRegionBuilder::FindBestMatch(const FZoneGraphRegionBuildInput& In
 		for (auto It = ConnectorGrid.CreateConstKeyIterator(Cell); It; ++It)
 		{
 			FConnector Other;
-			if (It.Value().Road == Connector.Id.Road || !FindConnector(It.Value(), Other) || Other.Profile != Connector.Profile
+			if (It.Value().Road == Connector.Id.Road || !FindConnector(It.Value(), Other)
+				|| !UE::ZoneGraphRegions::HaveSameLanes(Connector.Profile, Profile, Other.Profile, Input.Profiles.Find(Other.Profile), IsMade)
 				|| (Other.bMirrored == Connector.bMirrored && !bSymmetrical))
 			{
 				continue;
@@ -325,6 +333,10 @@ FZoneRoad FZoneGraphRegionBuilder::Snap(const FZoneGraphRegionBuildInput& Input,
 		FConnector Match, MatchOfMatch;
 		if (!FindBestMatch(Input, Connector, Match) || !FindBestMatch(Input, Match, MatchOfMatch) || !(MatchOfMatch.Id == Connector.Id))
 		{
+			if (!Input.bLanesToUnusedOpenings)
+			{
+				Result.Entries.RemoveAll([&Connector](const FZoneRoadJunctionEntry& Entry) { return Entry.IsOpen() && Entry.Id == Connector.Id.Entry; });
+			}
 			continue;
 		}
 
@@ -379,6 +391,11 @@ TSharedPtr<const FZoneGraphRegionBuilder::FGeometry> FZoneGraphRegionBuilder::Te
 
 	const TSharedPtr<FGeometry> Geometry = MakeShared<FGeometry>();
 	FZoneGraphStorage& Storage = Geometry->Storage;
+	const auto GetLaneId = [&Input](const FGuid& Profile, const int32 Index)
+	{
+		const TArray<int32>* LaneIds = Input.LaneIds.Find(Profile);
+		return LaneIds ? (*LaneIds)[Index] : Index;
+	};
 
 	if (Road.Type == EZoneRoadType::Road)
 	{
@@ -418,7 +435,7 @@ TSharedPtr<const FZoneGraphRegionBuilder::FGeometry> FZoneGraphRegionBuilder::Te
 			Key.Road = Id;
 			Key.StartEntry = Lane.StartEntryId;
 			Key.EndEntry = Lane.EndEntryId;
-			Key.Lane = Index;
+			Key.Lane = GetLaneId(Road.Profile.ID, Index);
 		}
 	}
 	else
@@ -460,7 +477,7 @@ TSharedPtr<const FZoneGraphRegionBuilder::FGeometry> FZoneGraphRegionBuilder::Te
 		const auto GetPermanentLane = [&](const int32 Index, const EZoneLaneDirection Direction, const FVector& Position)
 		{
 			const int32 Lane = FindProfileLane(Points[Index], Profiles[Index], Direction, Position);
-			return Entries[Index].bReverseProfile ? Profiles[Index].Lanes.Num() - 1 - Lane : Lane;
+			return GetLaneId(Entries[Index].Profile.ID, Entries[Index].bReverseProfile ? Profiles[Index].Lanes.Num() - 1 - Lane : Lane);
 		};
 		for (int32 Index = 0; Index < Storage.Lanes.Num(); ++Index)
 		{

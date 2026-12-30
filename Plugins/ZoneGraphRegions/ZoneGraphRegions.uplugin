@@ -3,7 +3,7 @@
 	"Version": 1,
 	"VersionName": "0.1",
 	"FriendlyName": "ZoneGraph Regions",
-	"Description": "Roads that players build during play: extends ZoneGraph with a runtime road network, rebuilds only the regions that changed on a worker thread and publishes them as ordinary ZoneGraph data.",
+	"Description": "Roads that players build during play and roads that designers placed, in one network: extends ZoneGraph, rebuilds only the regions that changed on a worker thread and publishes them as ordinary ZoneGraph data.",
 	"Category": "AI",
 	"CreatedBy": "",
 	"CreatedByURL": "",
@@ -20,11 +20,25 @@
 			"Name": "ZoneGraphRegions",
 			"Type": "Runtime",
 			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "ZoneGraphRegionsEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "ZoneGraphRegionsDemo",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
 		}
 	],
 	"Plugins": [
 		{
 			"Name": "ZoneGraph",
+			"Enabled": true
+		},
+		{
+			"Name": "EnhancedInput",
 			"Enabled": true
 		}
 	]

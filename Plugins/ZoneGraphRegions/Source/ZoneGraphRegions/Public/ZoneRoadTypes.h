@@ -41,6 +41,14 @@ enum class EZoneRoadEnd : uint8
 	End = 1,
 };
 
+/** A side of a road, seen in the direction from its start to its end. */
+UENUM(BlueprintType)
+enum class EZoneRoadSide : uint8
+{
+	Left,
+	Right,
+};
+
 /** A point of the curve of a road. The curve is a cubic Bezier: the controls are offsets from the position, zero makes a sharp corner. */
 USTRUCT(BlueprintType)
 struct FZoneRoadPoint
@@ -83,6 +91,7 @@ struct FZoneRoadEndRef
 	FZoneRoadEndRef(const FZoneRoadId InRoad, const EZoneRoadEnd InEnd) : Road(InRoad), End(InEnd) {}
 
 	bool operator==(const FZoneRoadEndRef& Other) const { return Road == Other.Road && End == Other.End; }
+	friend uint32 GetTypeHash(const FZoneRoadEndRef& Ref) { return HashCombineFast(GetTypeHash(Ref.Road), static_cast<uint32>(Ref.End)); }
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, SaveGame, Category = ZoneRoad)
 	FZoneRoadId Road;
@@ -100,8 +109,11 @@ struct FZoneRoadJunctionEntry
 	bool operator==(const FZoneRoadJunctionEntry& Other) const
 	{
 		return Id == Other.Id && Road == Other.Road && Position == Other.Position && Forward == Other.Forward && Up == Other.Up && Profile == Other.Profile
-			&& bReverseProfile == Other.bReverseProfile && Restrictions == Other.Restrictions && InnerTurnRadius == Other.InnerTurnRadius;
+			&& bReverseProfile == Other.bReverseProfile && Restrictions == Other.Restrictions && InnerTurnRadius == Other.InnerTurnRadius && bOpening == Other.bOpening;
 	}
+
+	/** @return true if no road belongs to this opening. A road end or another opening that lies at the same place still uses it. */
+	bool IsOpen() const { return bOpening && !Road.Road.IsValid(); }
 
 	/** Permanent within the junction. */
 	UPROPERTY(BlueprintReadOnly, SaveGame, Category = ZoneRoad)
@@ -135,6 +147,10 @@ struct FZoneRoadJunctionEntry
 	/** Only used with arc routing. */
 	UPROPERTY(BlueprintReadOnly, SaveGame, Category = ZoneRoad)
 	float InnerTurnRadius = 100.0f;
+
+	/** Made by the level designer: it stays when its road is removed, so that another road can be connected. It has no lanes while nothing uses it. */
+	UPROPERTY(BlueprintReadOnly, SaveGame, Category = ZoneRoad)
+	bool bOpening = false;
 };
 
 /** A road or junction as the player built it. */
@@ -181,8 +197,27 @@ struct ZONEGRAPHREGIONS_API FZoneRoad
 	UPROPERTY(BlueprintReadOnly, SaveGame, Category = ZoneRoad)
 	FVector RegionAnchor = FVector::ZeroVector;
 
+	/** The zone shape this road came from, invalid for roads made during play. Both parts of a road that was split keep it. */
+	UPROPERTY(BlueprintReadOnly, SaveGame, Category = ZoneRoad)
+	FGuid Source;
+
 	UPROPERTY(SaveGame)
 	int32 NextEntryId = 0;
+};
+
+/** Lanes of roads that were widened during play. The profiles of the project settings stay as the designer made them. */
+USTRUCT()
+struct FZoneRoadProfile
+{
+	GENERATED_BODY()
+
+	/** Its name and ID are those of the designer's profile it was made from, because the routing rules of the project go by them. */
+	UPROPERTY(SaveGame)
+	FZoneLaneProfile Profile;
+
+	/** Permanent id of each lane, see FZoneLaneKey::Lane. Lanes that were there before keep theirs, wherever a lane is added. */
+	UPROPERTY(SaveGame)
+	TArray<int32> LaneIds;
 };
 
 /** Permanent identity of a lane. Lane handles change with every rebuild, keys do not: save these. */
@@ -213,7 +248,10 @@ struct FZoneLaneKey
 	UPROPERTY(BlueprintReadOnly, SaveGame, Category = ZoneRoad)
 	int32 EndEntry = 0;
 
-	/** Index of the lane in the profile. In a junction the index in the profile it comes from (high 16 bits) and in the one it goes to (low 16 bits). */
+	/**
+	 * Id of the lane in its road: the index in the profile of the designer, or a new number for a lane that was added during play.
+	 * In a junction the id in the road it comes from (high 16 bits) and in the one it goes to (low 16 bits).
+	 */
 	UPROPERTY(BlueprintReadOnly, SaveGame, Category = ZoneRoad)
 	int32 Lane = 0;
 };
@@ -242,4 +280,10 @@ ZONEGRAPHREGIONS_API FZoneLaneProfile MirrorProfile(const FZoneLaneProfile& Prof
 
 /** @return true if the profile is the same seen from both ends. Unlike FZoneLaneProfile::IsSymmetrical() it accepts spacers. */
 ZONEGRAPHREGIONS_API bool IsMirrorSymmetrical(const FZoneLaneProfile& Profile);
+
+/**
+ * @param Made profiles that were made during play.
+ * @return true if roads with these profiles can go on into each other: they have the same profile, or one was widened to the same lanes.
+ */
+bool HaveSameLanes(const FGuid& A, const FZoneLaneProfile* LanesA, const FGuid& B, const FZoneLaneProfile* LanesB, TFunctionRef<bool(const FGuid&)> IsMade);
 }

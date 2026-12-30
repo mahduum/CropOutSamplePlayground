@@ -207,6 +207,14 @@
 		{
 			"Name": "UAFMass",
 			"Enabled": true
+		},
+		{
+			"Name": "ZoneGraphRegions",
+			"Enabled": true
+		},
+		{
+			"Name": "ZoneGraphRegionsMass",
+			"Enabled": true
 		}
 	],
 	"TargetPlatforms": [

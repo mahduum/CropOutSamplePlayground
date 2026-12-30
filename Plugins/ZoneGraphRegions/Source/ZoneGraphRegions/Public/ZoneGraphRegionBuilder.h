@@ -74,12 +74,16 @@ struct FZoneGraphRegionBuildInput
 
 	TArray<FChangedRoad> Changes;
 	TMap<FGuid, FZoneLaneProfile> Profiles;
+
+	/** Permanent ids of the lanes, only of profiles made during play. In the others it is the index. */
+	TMap<FGuid, TArray<int32>> LaneIds;
 	FZoneGraphTagMask LaneConnectionMask = FZoneGraphTagMask::All;
 	FZoneGraphTag PortalTag;
 	double RegionSize = 0.0;
 	double SnapDistance = 0.0;
 	double SnapAngle = 0.0;
 	double PortalLength = 100.0;
+	bool bLanesToUnusedOpenings = false;
 
 	/** Tessellates everything again, after the settings changed. */
 	bool bRebuildAll = false;

@@ -33,6 +33,17 @@ public:
 	UPROPERTY(EditAnywhere, config, AdvancedDisplay, Category = Regions, meta = (ClampMin = 10, ForceUnits = "cm"))
 	float PortalLength = 100.0f;
 
+	/**
+	 * Turns the zone shapes that designers placed into roads of the game when their level is loaded, so that players can connect, change and remove them.
+	 * Otherwise they stay the fixed graph that was built in the editor, separate from the roads of the players.
+	 */
+	UPROPERTY(EditAnywhere, config, Category = "Level Roads")
+	bool bUseLevelRoads = true;
+
+	/** Also builds the lanes to openings of a crossing that no road is connected to, as the editor does. Agents would walk to the opening and stop there. */
+	UPROPERTY(EditAnywhere, config, Category = "Level Roads")
+	bool bLanesToUnusedOpenings = false;
+
 	/** Lets the regions draw themselves with the ZoneGraph show flag. */
 	UPROPERTY(EditAnywhere, config, Category = Debug)
 	bool bDrawRegions = false;

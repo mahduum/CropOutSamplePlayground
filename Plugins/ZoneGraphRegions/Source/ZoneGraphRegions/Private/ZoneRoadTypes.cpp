@@ -56,6 +56,11 @@ FZoneLaneProfile MirrorProfile(const FZoneLaneProfile& Profile)
 	return Result;
 }
 
+bool HaveSameLanes(const FGuid& A, const FZoneLaneProfile* LanesA, const FGuid& B, const FZoneLaneProfile* LanesB, TFunctionRef<bool(const FGuid&)> IsMade)
+{
+	return A == B || (LanesA && LanesB && (IsMade(A) || IsMade(B)) && LanesA->Lanes == LanesB->Lanes);
+}
+
 bool IsMirrorSymmetrical(const FZoneLaneProfile& Profile)
 {
 	const int32 Last = Profile.Lanes.Num() - 1;
