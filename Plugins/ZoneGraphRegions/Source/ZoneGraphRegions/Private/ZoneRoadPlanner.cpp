@@ -231,14 +231,218 @@ static FZoneRoadConnection MakeLooseEnd(const FVector& Position)
 	return Connection;
 }
 
-TArray<FZoneRoadConnection> FZoneRoadPlanner::FindConnections(const FVector& Position, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile) const
+FZoneLaneProfileRef FZoneRoadPlanner::AddProfile(const FZoneLaneProfile& Lanes)
+{
+	return Local.AddProfile(Lanes);
+}
+
+static int32 CountLanes(const FZoneLaneProfile& Profile)
+{
+	int32 Count = 0;
+	for (const FZoneLaneDesc& Lane : Profile.Lanes)
+	{
+		Count += Lane.Direction != EZoneLaneDirection::None ? 1 : 0;
+	}
+	return Count;
+}
+
+/** @return the lanes a new road gets there, seen in its own direction. Empty if it keeps those that were drawn. */
+FZoneLaneProfile FZoneRoadPlanner::GetInheritedLanes(const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd) const
+{
+	FZoneLaneProfile Result;
+	const FZoneRoad* Road = Local.FindRoad(Connection.Road);
+	const FZoneLaneProfile* Lanes = nullptr;
+	bool bSameDirection = true;
+	if (Road && Connection.Type == EZoneRoadConnectionType::Continue)
+	{
+		Lanes = Local.FindProfile(Road->Profile);
+		bSameDirection = Connection.End != NewEnd;
+	}
+	else if (Road && Connection.Type == EZoneRoadConnectionType::Opening)
+	{
+		const FZoneRoadJunctionEntry* Entry = Road->Entries.FindByPredicate([&Connection](const FZoneRoadJunctionEntry& Other) { return Other.Id == Connection.Entry; });
+		Lanes = Entry ? Local.FindProfile(Entry->Profile) : nullptr;
+		bSameDirection = Entry && Entry->bReverseProfile == (NewEnd == EZoneRoadEnd::Start);
+	}
+	if (!Lanes)
+	{
+		return Result;
+	}
+	Result = *Lanes;
+	if (Connection.Type == EZoneRoadConnectionType::Continue)
+	{
+		if (Connection.FirstLane < 0 || Connection.NumLanes <= 0 || Connection.FirstLane + Connection.NumLanes > Lanes->Lanes.Num())
+		{
+			Result.Lanes.Reset();
+			return Result;
+		}
+		Result.Lanes = TArray<FZoneLaneDesc>(&Lanes->Lanes[Connection.FirstLane], Connection.NumLanes);
+	}
+	return bSameDirection ? Result : UE::ZoneGraphRegions::MirrorProfile(Result);
+}
+
+/**
+ * Fits lanes that were drawn to those they go on from, which all stay. If more were drawn, lanes with the same direction are doubled, towards the edge of the road.
+ * So lanes that were drawn in a fitting order stay as they are. A direction that the other road does not have is replaced: the number of lanes always stays.
+ * @param OutExtraWidth what is added at the right and at the left.
+ */
+static FZoneLaneProfile FitLanes(const FZoneLaneProfile& Drawn, const FZoneLaneProfile& Inherited, FVector2D& OutExtraWidth)
+{
+	OutExtraWidth = FVector2D::ZeroVector;
+	FZoneLaneProfile Result = Inherited;
+	const int32 NumExtra = CountLanes(Drawn) - CountLanes(Inherited);
+	if (NumExtra <= 0 || CountLanes(Inherited) == 0)
+	{
+		return Result;
+	}
+	const auto Count = [](const FZoneLaneProfile& Profile, const EZoneLaneDirection Direction)
+	{
+		int32 Number = 0;
+		for (const FZoneLaneDesc& Lane : Profile.Lanes)
+		{
+			Number += Lane.Direction == Direction ? 1 : 0;
+		}
+		return Number;
+	};
+	const int32 NumForward = Count(Inherited, EZoneLaneDirection::Forward);
+	const int32 NumBackward = Count(Inherited, EZoneLaneDirection::Backward);
+	const int32 ExtraForward = NumForward == 0 ? 0 : NumBackward == 0 ? NumExtra : FMath::Clamp(Count(Drawn, EZoneLaneDirection::Forward) - NumForward, 0, NumExtra);
+	for (const EZoneLaneDirection Direction : {EZoneLaneDirection::Forward, EZoneLaneDirection::Backward})
+	{
+		for (int32 Left = Direction == EZoneLaneDirection::Forward ? ExtraForward : NumExtra - ExtraForward; Left > 0; --Left)
+		{
+			const auto HasDirection = [Direction](const FZoneLaneDesc& Lane) { return Lane.Direction == Direction; };
+			const int32 First = Result.Lanes.IndexOfByPredicate(HasDirection);
+			const int32 Last = Result.Lanes.FindLastByPredicate(HasDirection);
+			const bool bRight = First <= Result.Lanes.Num() - 1 - Last; // listed from the right edge to the left one
+			const FZoneLaneDesc Copy = Result.Lanes[bRight ? First : Last];
+			Result.Lanes.Insert(Copy, bRight ? First : Last + 1);
+			(bRight ? OutExtraWidth.X : OutExtraWidth.Y) += Copy.Width;
+		}
+	}
+	return Result;
+}
+
+/** @return the lanes a new road gets there: always as many as were drawn, except at an opening. */
+FZoneLaneProfile FZoneRoadPlanner::GetFittedLanes(const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile, FVector2D& OutExtraWidth) const
+{
+	OutExtraWidth = FVector2D::ZeroVector;
+	const FZoneLaneProfile Inherited = GetInheritedLanes(Connection, NewEnd);
+	const FZoneLaneProfile* Drawn = Local.FindProfile(Profile);
+	return Drawn && Connection.Type == EZoneRoadConnectionType::Continue ? FitLanes(*Drawn, Inherited, OutExtraWidth) : Inherited;
+}
+
+/** @return true if a road drawn with this profile can go on there: for the same traffic, and at an opening with as many lanes. */
+bool FZoneRoadPlanner::CanInherit(const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile, const bool bKeepLanes) const
+{
+	const FZoneLaneProfile* Drawn = Local.FindProfile(Profile);
+	const FZoneLaneProfile Inherited = GetInheritedLanes(Connection, NewEnd);
+	const int32 NumInherited = CountLanes(Inherited);
+	if (!Drawn || NumInherited == 0)
+	{
+		return false;
+	}
+	FVector2D ExtraWidth;
+	if (Drawn->Lanes == GetFittedLanes(Connection, NewEnd, Profile, ExtraWidth).Lanes)
+	{
+		return true;
+	}
+	const int32 NumDrawn = CountLanes(*Drawn);
+
+	// A road can get wider where another one ends. An opening has to be used as a whole.
+	const bool bFits = Connection.Type == EZoneRoadConnectionType::Continue ? NumInherited <= NumDrawn : NumInherited == NumDrawn;
+	if (bKeepLanes || !bFits)
+	{
+		return false;
+	}
+	FZoneGraphTagMask Traffic = FZoneGraphTagMask::None;
+	for (const FZoneLaneDesc& Lane : Drawn->Lanes)
+	{
+		Traffic = Lane.Direction != EZoneLaneDirection::None ? Traffic | Lane.Tags : Traffic;
+	}
+	return !Inherited.Lanes.ContainsByPredicate([Traffic](const FZoneLaneDesc& Lane)
+		{ return Lane.Direction != EZoneLaneDirection::None && !Lane.Tags.ContainsAny(Traffic) && Lane.Tags != Traffic; });
+}
+
+/** Finds the lanes nearest to the place in which a new road can go on where a road ends. @param Connection has the road and its end, and gets the lanes. */
+bool FZoneRoadPlanner::FindLanesToContinue(const FVector& Position, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile, const bool bKeepLanes, FZoneRoadConnection& Connection) const
+{
+	const FZoneRoadEndRef End(Connection.Road, Connection.End);
+	const FZoneRoad& Road = *Local.FindRoad(End.Road);
+	const FZoneLaneProfile* Lanes = Local.FindProfile(Road.Profile);
+	const FZoneLaneProfile* Drawn = Local.FindProfile(Profile);
+	if (!Lanes || !Drawn || Local.IsAtJunction(End))
+	{
+		return false;
+	}
+	TArray<int32> Indices;
+	for (int32 Index = 0; Index < Lanes->Lanes.Num(); ++Index)
+	{
+		if (Lanes->Lanes[Index].Direction != EZoneLaneDirection::None)
+		{
+			Indices.Add(Index);
+		}
+	}
+	const TArray<FZoneRoadId> Users = Local.FindRoadsOfLanes(End);
+	const int32 Num = FMath::Min(Indices.Num(), CountLanes(*Drawn));
+	Connection.NumExtraLanes = CountLanes(*Drawn) - Num;
+	bool bFound = false;
+	for (int32 Begin = 0; Num > 0 && Begin + Num <= Indices.Num(); ++Begin)
+	{
+		FZoneRoadConnection Option = Connection;
+		Option.Type = EZoneRoadConnectionType::Continue;
+		Option.bAllLanes = Num == Indices.Num();
+		Option.FirstLane = Option.bAllLanes ? 0 : Indices[Begin];
+		Option.NumLanes = Option.bAllLanes ? Lanes->Lanes.Num() : Indices[Begin + Num - 1] - Option.FirstLane + 1;
+		bool bFree = true;
+		for (int32 Index = Option.FirstLane; Index < Option.FirstLane + Option.NumLanes; ++Index)
+		{
+			bFree &= !Users[Index].IsValid();
+		}
+		if (!bFree || !CanInherit(Option, NewEnd, Profile, bKeepLanes))
+		{
+			continue;
+		}
+		Option.Position = UE::ZoneGraphRegions::GetLanePlace(Road, End.End, *Lanes, Option.FirstLane, Option.NumLanes);
+		Option.Distance = FVector::Dist(Option.Position, Position);
+		if (!bFound || Option.Distance < Connection.Distance)
+		{
+			Connection = Option;
+			bFound = true;
+		}
+	}
+	return bFound;
+}
+
+void FZoneRoadPlanner::InheritLanes(FZoneRoadDrawing& Drawing, const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd) const
+{
+	FVector2D ExtraWidth;
+	const FZoneLaneProfile Lanes = GetFittedLanes(Connection, NewEnd, Drawing.Profile, ExtraWidth);
+	if (Lanes.Lanes.IsEmpty())
+	{
+		return;
+	}
+	Drawing.bKeepLanes = true;
+
+	// The profile of the other road itself if possible, so that they can be joined later
+	const FZoneRoad& Road = *Local.FindRoad(Connection.Road);
+	if (Connection.Type == EZoneRoadConnectionType::Continue && Local.FindProfile(Road.Profile)->Lanes == Lanes.Lanes)
+	{
+		Drawing.Profile = Road.Profile;
+	}
+	else if (const FZoneLaneProfile* Drawn = Local.FindProfile(Drawing.Profile); !Drawn || Drawn->Lanes != Lanes.Lanes)
+	{
+		Drawing.Profile = Local.AddProfile(Lanes);
+	}
+}
+
+TArray<FZoneRoadConnection> FZoneRoadPlanner::FindConnections(const FVector& Position, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile, const bool bKeepLanes) const
 {
 	using namespace UE::ZoneGraphRegions;
 
 	// Ends, openings and junctions count as nearer by the width of their road, because the road itself is always at least as near as its end
 	constexpr double Preferred = 50.0;
 	const double MaxDistance = Options.MaxDistance * FZoneRoadConnectionChoice::KeepFactor;
-	const FZoneLaneProfile* NewLanes = Local.FindProfile(Profile);
 	TArray<FZoneRoadConnection> Result;
 	const auto Add = [&Result](const EZoneRoadConnectionType Type, const FZoneRoadId Road, const FVector& Place, const double Distance, const double Score) -> FZoneRoadConnection&
 	{
@@ -269,7 +473,11 @@ TArray<FZoneRoadConnection> FZoneRoadPlanner::FindConnections(const FVector& Pos
 				const double EntryWidth = GetWidth(Local, Entry.Profile);
 				Nearest = FMath::Min(Nearest, Distance);
 				Width = FMath::Max(Width, EntryWidth);
-				if (Distance <= MaxDistance && FitsOpening(Local, Profile, NewEnd, Entry) && Local.IsOpeningFree(Id, Entry))
+				FZoneRoadConnection Opening;
+				Opening.Type = EZoneRoadConnectionType::Opening;
+				Opening.Road = Id;
+				Opening.Entry = Entry.Id;
+				if (Distance <= MaxDistance && CanInherit(Opening, NewEnd, Profile, bKeepLanes) && Local.IsOpeningFree(Id, Entry))
 				{
 					Add(EZoneRoadConnectionType::Opening, Id, Entry.Position, Distance, Distance - EntryWidth - Preferred).Entry = Entry.Id;
 				}
@@ -286,6 +494,14 @@ TArray<FZoneRoadConnection> FZoneRoadPlanner::FindConnections(const FVector& Pos
 		{
 			const FVector& Place = Road.GetEndPoint(End).Position;
 			const double Distance = FVector::Dist(Place, Position);
+			FZoneRoadConnection Lanes;
+			Lanes.Road = Id;
+			Lanes.End = End;
+			if (Distance <= MaxDistance + Width * 0.5 && FindLanesToContinue(Position, NewEnd, Profile, bKeepLanes, Lanes) && Lanes.Distance <= MaxDistance)
+			{
+				Lanes.Score = Lanes.Distance - Width - Preferred;
+				Result.Add(Lanes);
+			}
 			if (Distance > MaxDistance)
 			{
 				continue;
@@ -295,11 +511,13 @@ TArray<FZoneRoadConnection> FZoneRoadPlanner::FindConnections(const FVector& Pos
 			{
 				continue; // in a junction, or several ends at one place, which are one option
 			}
-			if (Ends.Num() == 1 && NewLanes && Local.HaveSameLanes(Road.Profile, Profile) && (NewEnd != End || IsMirrorSymmetrical(*NewLanes)))
+			// A junction would cut off roads that go on in some of the lanes
+			const bool bGoesOn = Local.FindRoadsOfLanes(Ends[0]).ContainsByPredicate([&Ends](const FZoneRoadId User)
+				{ return User.IsValid() && !Ends.ContainsByPredicate([User](const FZoneRoadEndRef& Other) { return Other.Road == User; }); });
+			if (!bGoesOn)
 			{
-				Add(EZoneRoadConnectionType::Continue, Id, Place, Distance, Distance - Width - Preferred).End = End;
+				Add(EZoneRoadConnectionType::RoadEnd, Id, Place, Distance, Distance - Width).End = End;
 			}
-			Add(EZoneRoadConnectionType::RoadEnd, Id, Place, Distance, Distance - Width).End = End;
 		}
 
 		// One option each time the road comes by
@@ -345,6 +563,14 @@ TArray<FZoneRoadConnection> FZoneRoadPlanner::FindConnections(const FVector& Pos
 	return Result;
 }
 
+/** @return true if both connect to the same end of a road, or to the same opening. */
+static bool IsSamePlace(const FZoneRoadConnection& A, const FZoneRoadConnection& B)
+{
+	const auto IsAtEnd = [](const FZoneRoadConnection& Connection) { return Connection.Type == EZoneRoadConnectionType::Continue || Connection.Type == EZoneRoadConnectionType::RoadEnd; };
+	const bool bOpenings = A.Type == EZoneRoadConnectionType::Opening && B.Type == EZoneRoadConnectionType::Opening;
+	return A.Road == B.Road && ((IsAtEnd(A) && IsAtEnd(B) && A.End == B.End) || (bOpenings && A.Entry == B.Entry));
+}
+
 TArray<FZoneRoadConnection> FZoneRoadPlanner::FindConnections(const FZoneRoadDrawing& Drawing, const EZoneRoadEnd NewEnd) const
 {
 	if (Drawing.Points.Num() < 2)
@@ -352,10 +578,14 @@ TArray<FZoneRoadConnection> FZoneRoadPlanner::FindConnections(const FZoneRoadDra
 		return {};
 	}
 	const bool bStart = NewEnd == EZoneRoadEnd::Start;
-	TArray<FZoneRoadConnection> Result = FindConnections((bStart ? Drawing.Points[0] : Drawing.Points.Last()).Position, NewEnd, Drawing.Profile);
+	TArray<FZoneRoadConnection> Result = FindConnections((bStart ? Drawing.Points[0] : Drawing.Points.Last()).Position, NewEnd, Drawing.Profile, Drawing.bKeepLanes);
 	FZoneRoadDrawing Alone = Drawing;
 	Alone.Start = MakeLooseEnd(Drawing.Points[0].Position);
 	Alone.End = MakeLooseEnd(Drawing.Points.Last().Position);
+
+	// While a road is short, its end is still near the place where it starts. It cannot go back there.
+	const FZoneRoadConnection& Other = bStart ? Drawing.End : Drawing.Start;
+	Result.RemoveAll([&Other](const FZoneRoadConnection& Connection) { return IsSamePlace(Connection, Other); });
 
 	// A junction that would only take the road through one of its openings is the same as that opening
 	Result.RemoveAll([&](const FZoneRoadConnection& Connection)
@@ -397,12 +627,14 @@ FZoneRoadConnection FZoneRoadPlanner::ResolveJunction(const FZoneRoadConnection&
 	for (const FZoneRoadJunctionEntry& Entry : Junction->Entries)
 	{
 		const double Angle = GetAngle(Entry.Position - Next.Position, Entry.Forward);
-		if (Angle <= BestAngle && FitsOpening(Local, Drawing.Profile, NewEnd, Entry) && Local.IsOpeningFree(Connection.Road, Entry))
+		FZoneRoadConnection Opening = Connection;
+		Opening.Type = EZoneRoadConnectionType::Opening;
+		Opening.Entry = Entry.Id;
+		Opening.Position = Entry.Position;
+		if (Angle <= BestAngle && CanInherit(Opening, NewEnd, Drawing.Profile, Drawing.bKeepLanes) && Local.IsOpeningFree(Connection.Road, Entry))
 		{
 			BestAngle = Angle;
-			Result.Type = EZoneRoadConnectionType::Opening;
-			Result.Entry = Entry.Id;
-			Result.Position = Entry.Position;
+			Result = Opening;
 		}
 	}
 	return Result;
@@ -444,10 +676,103 @@ bool FZoneRoadPlanner::GetPlace(const FZoneRoadConnection& Connection, FVector& 
 	case EZoneRoadConnectionType::RoadMiddle:
 		OutPlace = Paths.FindChecked(Connection.Road)->GetPosition(Connection.Along);
 		return FMath::IsFinite(Connection.Along);
+	case EZoneRoadConnectionType::Continue:
+		{
+			const FZoneRoadEndRef End(Connection.Road, Connection.End);
+			const FZoneLaneProfile* Lanes = Local.FindProfile(Road->Profile);
+			if (!Lanes || Connection.FirstLane < 0 || Connection.NumLanes <= 0 || Connection.FirstLane + Connection.NumLanes > Lanes->Lanes.Num() || Local.IsAtJunction(End))
+			{
+				return false;
+			}
+			const TArray<FZoneRoadId> Users = Local.FindRoadsOfLanes(End);
+			for (int32 Index = Connection.FirstLane; Index < Connection.FirstLane + Connection.NumLanes; ++Index)
+			{
+				if (Users[Index].IsValid())
+				{
+					return false;
+				}
+			}
+			OutPlace = UE::ZoneGraphRegions::GetLanePlace(*Road, Connection.End, *Lanes, Connection.FirstLane, Connection.NumLanes);
+			return true;
+		}
 	default:
 		OutPlace = Road->GetEndPoint(Connection.End).Position;
 		return !Local.IsAtJunction(FZoneRoadEndRef(Connection.Road, Connection.End));
 	}
+}
+
+/** Makes the curve leave or arrive in this direction. */
+static void SetEndDirection(TArray<FZoneRoadPoint>& Points, const EZoneRoadEnd End, const FVector& Away)
+{
+	using namespace UE::ZoneGraphRegions;
+	const bool bStart = End == EZoneRoadEnd::Start;
+	const FVector Next = (bStart ? Points[1] : Points.Last(1)).Position;
+	FZoneRoadPoint& Point = GetEnd(Points, End);
+	(bStart ? Point.OutControl : Point.InControl) = Away * (FVector::Dist(Next, Point.Position) / 3.0);
+}
+
+/** Moves the end of an aligned road away from the road it goes on from, so that a piece that gets wider fits between them. Lanes that both have stay in line. */
+EZoneRoadProblem FZoneRoadPlanner::MakeRoomToWiden(TArray<FZoneRoadPoint>& Points, const EZoneRoadEnd NewEnd, const FZoneRoadConnection& Connection, const FVector2D& ExtraWidth) const
+{
+	using namespace UE::ZoneGraphRegions;
+
+	/** Of the way ahead, so that the road itself does not get lost. */
+	constexpr double MaxShare = 0.5;
+
+	const FVector Away = GetOutward(*Local.FindRoad(Connection.Road), Connection.End);
+	const FZoneRoadPoint End = GetEnd(Points, NewEnd);
+	const FVector Next = (NewEnd == EZoneRoadEnd::Start ? Points[1] : Points.Last(1)).Position;
+
+	// Not steeper than 45 degrees for the lanes at the edge
+	const double MinLength = FMath::Max3(Options.MinPieceLength, ExtraWidth.X, ExtraWidth.Y);
+	const double Length = FMath::Min(FMath::Max(Options.LaneTaper, MinLength), FVector::DotProduct(Next - End.Position, Away) * MaxShare);
+	if (Length < MinLength)
+	{
+		return EZoneRoadProblem::TooShort;
+	}
+	const FVector Forward = NewEnd == EZoneRoadEnd::Start ? Away : -Away;
+	const FVector Right = FVector::CrossProduct(End.Up, Forward).GetSafeNormal();
+	MoveEnd(Points, NewEnd, End.Position + Away * Length + Right * ((ExtraWidth.X - ExtraWidth.Y) * 0.5));
+	SetEndDirection(Points, NewEnd, Away);
+	return EZoneRoadProblem::None;
+}
+
+/** @return true if something lies where a road gets wider. */
+bool FZoneRoadPlanner::IsWideningBlocked(const FZoneRoadPlan& Plan, const FZoneRoadId Junction, FVector& OutPlace) const
+{
+	using namespace UE::ZoneGraphRegions;
+	const TArray<FZoneRoadJunctionEntry>& Entries = Plan.After.FindRoad(Junction)->Entries;
+	double Width = 0.0;
+	FZoneRoadPath Piece;
+	Piece.Positions = {Entries[0].Position, Entries[1].Position};
+	Piece.Distances = {0.0, FVector::Dist(Entries[0].Position, Entries[1].Position)};
+	Piece.Bounds = FBox(Piece.Positions);
+	for (const FZoneRoadJunctionEntry& Entry : Entries)
+	{
+		Width = FMath::Max(Width, GetWidth(Plan.After, Entry.Profile));
+	}
+	for (const TPair<FZoneRoadId, FZoneRoad>& Road : Plan.After.GetRoads())
+	{
+		if (Road.Key == Junction || Entries.ContainsByPredicate([&Road](const FZoneRoadJunctionEntry& Entry) { return Entry.Road.Road == Road.Key; }))
+		{
+			continue;
+		}
+		if (Road.Value.Type == EZoneRoadType::Junction)
+		{
+			OutPlace = Piece.Positions[0];
+			if (IsThroughJunction(Road.Value, Piece, Width))
+			{
+				return true;
+			}
+			continue;
+		}
+		const FZoneRoadPath Path(Road.Value.Points);
+		if (FindOverlapOf({&Piece, Width * 0.5}, {&Path, GetWidth(Plan.After, Road.Value.Profile) * 0.5}, false, Options, OutPlace))
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 EZoneRoadProblem FZoneRoadPlanner::AlignEnd(TArray<FZoneRoadPoint>& Points, const EZoneRoadEnd NewEnd, const FZoneRoadConnection& Connection) const
@@ -475,11 +800,8 @@ EZoneRoadProblem FZoneRoadPlanner::AlignEnd(TArray<FZoneRoadPoint>& Points, cons
 	{
 		return EZoneRoadProblem::TurnTooSharp;
 	}
-	const bool bStart = NewEnd == EZoneRoadEnd::Start;
-	const FVector Next = (bStart ? Points[1] : Points.Last(1)).Position;
-	FZoneRoadPoint& Point = GetEnd(Points, NewEnd);
-	Point.Up = Up;
-	(bStart ? Point.OutControl : Point.InControl) = -Outward * (FVector::Dist(Next, Point.Position) / 3.0);
+	GetEnd(Points, NewEnd).Up = Up;
+	SetEndDirection(Points, NewEnd, -Outward);
 	return EZoneRoadProblem::None;
 }
 
@@ -529,6 +851,48 @@ bool FZoneRoadPlanner::IsThroughJunction(const FZoneRoad& Junction, const FZoneR
 	return false;
 }
 
+EZoneRoadProblem FZoneRoadPlanner::CheckAngles(const FNode& Node) const
+{
+	using namespace UE::ZoneGraphRegions;
+	const double MinAngle = FMath::Clamp(90.0 - Options.MaxSkew, MinMeetingAngle, 90.0);
+	TArray<FVector> Others;
+	for (const FZoneRoadArm& Arm : Node.Arms)
+	{
+		if (!Arm.bNew)
+		{
+			Others.Add(Arm.Direction);
+		}
+	}
+	if (const FZoneRoad* Junction = Local.FindRoad(Node.Junction))
+	{
+		for (const FZoneRoadJunctionEntry& Entry : Junction->Entries)
+		{
+			if (!Local.IsOpeningFree(Node.Junction, Entry))
+			{
+				Others.Add(-Entry.Forward);
+			}
+		}
+	}
+	for (const FZoneRoadArm& Arm : Node.Arms)
+	{
+		for (const FVector& Other : Others)
+		{
+			const double Angle = GetAngle(Arm.Direction, Other);
+			if (Arm.bNew && Angle < MinAngle)
+			{
+				return Angle < MinMeetingAngle ? EZoneRoadProblem::AngleTooSmall : EZoneRoadProblem::NotSquare;
+			}
+
+			// Straight on from a single road its lanes go on one by one. A junction would mix them.
+			if (Arm.bNew && !Node.Junction.IsValid() && Others.Num() == 1 && Angle > 180.0 - MinAngle)
+			{
+				return EZoneRoadProblem::NotSquare;
+			}
+		}
+	}
+	return EZoneRoadProblem::None;
+}
+
 EZoneRoadProblem FZoneRoadPlanner::AddEndNode(const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd, TArray<FPart>& Parts, TArray<FNode>& Nodes) const
 {
 	using namespace UE::ZoneGraphRegions;
@@ -576,7 +940,7 @@ EZoneRoadProblem FZoneRoadPlanner::AddEndNode(const FZoneRoadConnection& Connect
 		Node.Arms.Add({Direction, Part.Width});
 		Node.Arms.Add({-Direction, Part.Width});
 	}
-	Node.Arms.Add({Away, Parts[0].Width});
+	Node.Arms.Add({Away, Parts[0].Width, true});
 	(bStart ? Parts[0].StartNode : Parts[0].EndNode) = NodeIndex;
 	return EZoneRoadProblem::None;
 }
@@ -657,7 +1021,7 @@ EZoneRoadProblem FZoneRoadPlanner::AddCrossings(const FZoneRoadConnection& Start
 			Parts[0].Cuts.Emplace(Along, NodeIndex);
 			const FVector Direction = NewPath.GetDirection(Along);
 			const FVector OtherDirection = (Path.Positions[OtherIndex + 1] - Path.Positions[OtherIndex]).GetSafeNormal();
-			Node.Arms = {{Direction, NewWidth}, {-Direction, NewWidth}, {OtherDirection, Width}, {-OtherDirection, Width}};
+			Node.Arms = {{Direction, NewWidth, true}, {-Direction, NewWidth, true}, {OtherDirection, Width}, {-OtherDirection, Width}};
 		});
 	}
 	return EZoneRoadProblem::None;
@@ -785,6 +1149,10 @@ FZoneRoadPlan FZoneRoadPlanner::MakePlan(const FZoneRoadDrawing& Drawing, const 
 	}
 
 	const FZoneRoadConnection Connections[] = {ResolveJunction(Drawing.Start, Drawing, EZoneRoadEnd::Start), ResolveJunction(Drawing.End, Drawing, EZoneRoadEnd::End)};
+	FZoneRoadDrawing Lanes;
+	Lanes.Profile = Drawing.Profile;
+	Lanes.bKeepLanes = Drawing.bKeepLanes;
+	FVector2D ExtraWidths[2] = {FVector2D::ZeroVector, FVector2D::ZeroVector};
 	for (const EZoneRoadEnd End : {EZoneRoadEnd::Start, EZoneRoadEnd::End})
 	{
 		FVector Place = GetEnd(Points, End).Position;
@@ -792,6 +1160,15 @@ FZoneRoadPlan FZoneRoadPlanner::MakePlan(const FZoneRoadDrawing& Drawing, const 
 		if (!GetPlace(Connection, Place))
 		{
 			return Fail(EZoneRoadProblem::Gone, Connection.Position);
+		}
+		if (Connection.Type == EZoneRoadConnectionType::Continue || Connection.Type == EZoneRoadConnectionType::Opening)
+		{
+			if (!CanInherit(Connection, End, Lanes.Profile, Lanes.bKeepLanes))
+			{
+				return Fail(EZoneRoadProblem::LanesDoNotFit, Place);
+			}
+			GetFittedLanes(Connection, End, Lanes.Profile, ExtraWidths[static_cast<int32>(End)]);
+			InheritLanes(Lanes, Connection, End);
 		}
 		MoveEnd(Points, End, Place);
 	}
@@ -809,12 +1186,25 @@ FZoneRoadPlan FZoneRoadPlanner::MakePlan(const FZoneRoadDrawing& Drawing, const 
 			return Fail(Problem, GetEnd(Points, End).Position);
 		}
 	}
+	for (const EZoneRoadEnd End : {EZoneRoadEnd::Start, EZoneRoadEnd::End})
+	{
+		const FVector2D& ExtraWidth = ExtraWidths[static_cast<int32>(End)];
+		const EZoneRoadProblem Problem = ExtraWidth.IsZero() ? EZoneRoadProblem::None : MakeRoomToWiden(Points, End, Connections[static_cast<int32>(End)], ExtraWidth);
+		if (Problem != EZoneRoadProblem::None)
+		{
+			return Fail(Problem, GetEnd(Points, End).Position);
+		}
+	}
+	if (IsSamePlace(Connections[0], Connections[1]) || !IsValidCurve(Points) || GetCurveLength(Points) < Options.MinPieceLength)
+	{
+		return Fail(EZoneRoadProblem::TooShort, Points.Last().Position); // measured again: the ends have moved and turned
+	}
 	const FZoneRoadPath NewPath(Points);
 	TArray<FPart> Parts;
 	TArray<FNode> Nodes;
 	Parts.AddDefaulted();
 	Parts[0].Path = &NewPath;
-	Parts[0].Width = GetWidth(Local, Drawing.Profile);
+	Parts[0].Width = GetWidth(Local, Lanes.Profile);
 	for (const EZoneRoadEnd End : {EZoneRoadEnd::Start, EZoneRoadEnd::End})
 	{
 		const EZoneRoadProblem Problem = AddEndNode(Connections[static_cast<int32>(End)], End, Parts, Nodes);
@@ -848,6 +1238,14 @@ FZoneRoadPlan FZoneRoadPlanner::MakePlan(const FZoneRoadDrawing& Drawing, const 
 			return Fail(Problem, Place);
 		}
 	}
+	for (const FNode& Node : Nodes)
+	{
+		const EZoneRoadProblem Problem = CheckAngles(Node);
+		if (Problem != EZoneRoadProblem::None)
+		{
+			return Fail(Problem, Node.Position);
+		}
+	}
 
 	// First with the corners that were asked for, then with smaller ones
 	for (const double Scale : {1.0, 0.5, 0.0})
@@ -861,7 +1259,7 @@ FZoneRoadPlan FZoneRoadPlanner::MakePlan(const FZoneRoadDrawing& Drawing, const 
 			Node.Ends.Reset();
 		}
 		Plan.After = Local;
-		Parts[0].Road = Plan.After.CreateRoad(Drawing.Profile, Points, Drawing.Tags);
+		Parts[0].Road = Plan.After.CreateRoad(Lanes.Profile, Points, Drawing.Tags);
 		Fail(EZoneRoadProblem::None, FVector::ZeroVector);
 		for (FPart& Part : Parts)
 		{
@@ -946,6 +1344,24 @@ FZoneRoadPlan FZoneRoadPlanner::MakePlan(const FZoneRoadDrawing& Drawing, const 
 			Plan.After.BindOpenings(Connection.Road);
 			Plan.Junctions.AddUnique(Connection.Road);
 		}
+		if (!ExtraWidths[static_cast<int32>(End)].IsZero())
+		{
+			// The new road may have cut the other one somewhere else
+			const FPart* Part = Parts.FindByPredicate([&Connection](const FPart& Other) { return Other.Road == Connection.Road; });
+			const FZoneRoadId Other = Part && Connection.End == EZoneRoadEnd::End ? Part->Pieces.Last() : Connection.Road;
+			const FZoneRoadEndRef NewEnd(End == EZoneRoadEnd::Start ? Plan.NewRoads[0] : Plan.NewRoads.Last(), End);
+			const FZoneRoadId Widening = Plan.After.CreateJunction({FZoneRoadEndRef(Other, Connection.End), NewEnd}, Options.JunctionTags, Options.Routing);
+			if (Plan.After.FindRoad(Widening)->Entries.Num() != 2)
+			{
+				return Fail(EZoneRoadProblem::LanesDoNotFit, Connection.Position);
+			}
+			Plan.Junctions.Add(Widening);
+			FVector Blocked;
+			if (bCheckOverlaps && IsWideningBlocked(Plan, Widening, Blocked))
+			{
+				return Fail(EZoneRoadProblem::Overlap, Blocked);
+			}
+		}
 	}
 	Plan.bStartConnected = Connections[0].Type != EZoneRoadConnectionType::None;
 	Plan.bEndConnected = Connections[1].Type != EZoneRoadConnectionType::None;
@@ -961,20 +1377,23 @@ FZoneRoadPlan FZoneRoadPlanner::MakePlan(const FZoneRoadDrawing& Drawing, const 
 
 FZoneRoadPlan FZoneRoadPlanner::MakeBestPlan(FZoneRoadDrawing Drawing) const
 {
-	const TArray<FZoneRoadConnection> Starts = FindConnections(Drawing, EZoneRoadEnd::Start);
-	const TArray<FZoneRoadConnection> Ends = FindConnections(Drawing, EZoneRoadEnd::End);
 	const auto FindBest = [](TConstArrayView<FZoneRoadConnection> Found)
 	{
 		const FZoneRoadConnection* Best = Found.FindByPredicate([](const FZoneRoadConnection& Connection)
 			{ return Connection.Problem == EZoneRoadProblem::None && Connection.Type != EZoneRoadConnectionType::None && Connection.Type != EZoneRoadConnectionType::AddLane; });
 		return Best ? *Best : FZoneRoadConnection();
 	};
-	const FZoneRoadConnection Start = FindBest(Starts);
-	const FZoneRoadConnection End = FindBest(Ends);
+	const FZoneRoadConnection Start = FindBest(FindConnections(Drawing, EZoneRoadEnd::Start));
+	const FZoneRoadConnection End = FindBest(FindConnections(Drawing, EZoneRoadEnd::End));
+
+	// With the lanes the road has if its start is connected
+	FZoneRoadDrawing Inherited = Drawing;
+	InheritLanes(Inherited, Start, EZoneRoadEnd::Start);
+	const FZoneRoadConnection EndAfterStart = Inherited.bKeepLanes != Drawing.bKeepLanes ? FindBest(FindConnections(Inherited, EZoneRoadEnd::End)) : End;
 	const FZoneRoadConnection Loose;
 	FZoneRoadPlan First;
 	bool bFirst = true;
-	for (const TPair<FZoneRoadConnection, FZoneRoadConnection>& Pair : {MakeTuple(Start, End), MakeTuple(Loose, End), MakeTuple(Start, Loose), MakeTuple(Loose, Loose)})
+	for (const TPair<FZoneRoadConnection, FZoneRoadConnection>& Pair : {MakeTuple(Start, EndAfterStart), MakeTuple(Loose, End), MakeTuple(Start, Loose), MakeTuple(Loose, Loose)})
 	{
 		Drawing.Start = Pair.Key;
 		Drawing.End = Pair.Value;
@@ -1145,8 +1564,10 @@ void FZoneRoadPlanner::BuildPreview(FZoneRoadPlan& Plan)
 			const FVector Position = Edited.FindRoad(Id)->GetEndPoint(End).Position;
 			for (const TPair<FZoneRoadId, FZoneRoad>& Road : Edited.GetRoads())
 			{
-				if (Road.Value.Type == EZoneRoadType::Road && (FVector::Dist(Road.Value.Points[0].Position, Position) <= SnapDistance
-					|| FVector::Dist(Road.Value.Points.Last().Position, Position) <= SnapDistance))
+				// Roads that go on in some of the lanes have their middle elsewhere
+				const double Reach = SnapDistance + (UE::ZoneGraphRegions::GetWidth(Edited, Road.Value.Profile) + UE::ZoneGraphRegions::GetWidth(Edited, Edited.FindRoad(Id)->Profile)) * 0.5;
+				if (Road.Value.Type == EZoneRoadType::Road && (FVector::Dist(Road.Value.Points[0].Position, Position) <= Reach
+					|| FVector::Dist(Road.Value.Points.Last().Position, Position) <= Reach))
 				{
 					Shown.Add(Road.Key);
 				}

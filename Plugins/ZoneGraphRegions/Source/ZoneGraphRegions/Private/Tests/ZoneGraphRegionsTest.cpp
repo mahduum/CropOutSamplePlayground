@@ -13,6 +13,7 @@
 #include "ZoneGraphRegionsSettings.h"
 #include "ZoneGraphSettings.h"
 #include "ZoneGraphSubsystem.h"
+#include "../ZoneRoadCurve.h"
 #include "ZoneRoadLevelData.h"
 #include "ZoneRoadNetwork.h"
 #include "ZoneRoadPlanner.h"
@@ -1087,7 +1088,11 @@ bool FZoneRoadConnectTest::RunTest(const FString& Parameters)
 	Network = FZoneRoadNetwork();
 	const FZoneRoadId Joined = Network.CreateRoad(Street, MakeLine(FVector(-6000, 0, 0), FVector(6000, 0, 0)));
 	Network.CreateConnectedRoad(Street, MakeLine(FVector(0, -5000, 0), FVector::ZeroVector), FZoneGraphTagMask::None, Options, bStart, bEnd);
-	TestProblem(TEXT("Into the junction at 35 degrees"), Draw(FRotator(0, 145, 0).RotateVector(FVector(5500, 0, 0)), Loose, FVector::ZeroVector, EZoneRoadConnectionType::Junction), EZoneRoadProblem::None);
+	const FVector Skewed = FRotator(0, 145, 0).RotateVector(FVector(5500, 0, 0));
+	TestProblem(TEXT("Junctions are nearly square"), Draw(Skewed, Loose, FVector::ZeroVector, EZoneRoadConnectionType::Junction), EZoneRoadProblem::NotSquare);
+	FZoneRoadConnectOptions AnyAngle;
+	AnyAngle.MaxSkew = 70.0f;
+	TestProblem(TEXT("Into the junction at 35 degrees"), Draw(Skewed, Loose, FVector::ZeroVector, EZoneRoadConnectionType::Junction, AnyAngle), EZoneRoadProblem::None);
 	TestEqual(TEXT("Built"), Build() ? Network.GetRoads().Num() : 0, 5);
 	int32 NumReached = 0;
 	for (const TPair<FZoneRoadId, FZoneRoad>& Road : Network.GetRoads())
@@ -1106,8 +1111,10 @@ bool FZoneRoadConnectTest::RunTest(const FString& Parameters)
 		Drawing.Profile = FZoneLaneProfileRef(MakeOneWay());
 		const FZoneRoadPlanner Planner(Network, {FVector(8000, 0, 0), FVector(4000, 0, 0)}, Options);
 		const TArray<FZoneRoadConnection> Found = Planner.FindConnections(Drawing, EZoneRoadEnd::End);
-		TestFalse(TEXT("One way roads that meet head on do not continue"), Found.ContainsByPredicate([](const FZoneRoadConnection& Option) { return Option.Type == EZoneRoadConnectionType::Continue; }));
-		Drawing.End = *Found.FindByPredicate([](const FZoneRoadConnection& Option) { return Option.Type == EZoneRoadConnectionType::RoadEnd; });
+		TestTrue(TEXT("Drawn against a one way road it takes over its direction"), Found[0].Type == EZoneRoadConnectionType::Continue && Found[0].Problem == EZoneRoadProblem::None);
+		Drawing.bKeepLanes = true;
+		TestFalse(TEXT("Not if it has to keep its own"), Planner.FindConnections(Drawing, EZoneRoadEnd::End).ContainsByPredicate([](const FZoneRoadConnection& Option) { return Option.Type == EZoneRoadConnectionType::Continue; }));
+		Drawing.End = Found[0];
 		Plan = Planner.MakePlan(Drawing);
 		FZoneRoadPlanner::BuildPreview(Plan);
 		TestProblem(TEXT("Head on"), Plan.Problem, EZoneRoadProblem::LanesDoNotFit);
@@ -1765,6 +1772,524 @@ bool FZoneRoadLanesTest::RunTest(const FString& Parameters)
 	}
 	AddInfo(FString::Printf(TEXT("Drawing alongside among %d roads and junctions: %.2f ms per frame, %d of %d possible"),
 		Network.GetRoads().Num(), (FPlatformTime::Seconds() - Begin) * 1000.0 / NumFrames, NumPossible, NumFrames));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FZoneRoadLaneForLaneTest, "ZoneGraphRegions.LaneForLane", EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+/** The lanes a player chooses, and roads that go on in some lanes of another one. */
+bool FZoneRoadLaneForLaneTest::RunTest(const FString& Parameters)
+{
+	using namespace UE::ZoneGraphRegions::Tests;
+	const FSettingsScope SettingsScope;
+	constexpr EZoneRoadLaneChoice O = EZoneRoadLaneChoice::None;
+	constexpr EZoneRoadLaneChoice F = EZoneRoadLaneChoice::Forward;
+	constexpr EZoneRoadLaneChoice B = EZoneRoadLaneChoice::Backward;
+	using FColumns = TArray<EZoneRoadLaneChoice>;
+
+	// Columns
+	FZoneRoadLaneSelection Selection;
+	TestTrue(TEXT("One free column at first"), Selection.GetColumns() == FColumns{O} && Selection.GetNumLanes() == 0);
+	Selection.Click(0, F);
+	TestTrue(TEXT("More on both sides"), Selection.GetColumns() == FColumns{O, F, O});
+	Selection.Click(1, B);
+	TestTrue(TEXT("The other direction"), Selection.GetColumns() == FColumns{O, B, O});
+	Selection.Click(1, F);
+	Selection.Click(2, B);
+	TestTrue(TEXT("A second lane"), Selection.GetColumns() == FColumns{O, F, B, O});
+	Selection.Click(3, B);
+	TestTrue(TEXT("A third lane"), Selection.GetColumns() == FColumns{O, F, B, B, O});
+	const FZoneLaneProfile Stamped = Selection.MakeProfile(MakeOneWay());
+	TestTrue(TEXT("One forward and two back, from the right edge"), Stamped.Lanes.Num() == 3 && Stamped.Lanes[0].Direction == EZoneLaneDirection::Backward
+		&& Stamped.Lanes[1].Direction == EZoneLaneDirection::Backward && Stamped.Lanes[2].Direction == EZoneLaneDirection::Forward && Stamped.Lanes[0].Tags == FZoneGraphTagMask(DriveTag));
+	Selection.Click(2, B);
+	TestTrue(TEXT("A free one between two lanes"), Selection.GetColumns() == FColumns{O, F, O, B, O} && Selection.MakeProfile(MakeOneWay()).Lanes.Num() == 2);
+	Selection.Click(1, F);
+	TestTrue(TEXT("Never two free ones side by side"), Selection.GetColumns() == FColumns{O, B, O});
+	Selection.Click(1, B);
+	TestTrue(TEXT("Back to the start"), Selection.GetColumns() == FColumns{O});
+	Selection.Click(7, B);
+	Selection.Click(0, O);
+	TestTrue(TEXT("Nothing"), Selection.GetColumns() == FColumns{O});
+
+	// A road with two lanes each way that ends at the origin. Across it, from one edge to the other: 1 and 2 lead towards the end, 3 and 4 come back.
+	const auto MakeLanes = [](const TArray<EZoneLaneDirection>& FromRight)
+	{
+		FZoneLaneProfile Profile = MakeOneWay();
+		const FZoneLaneDesc Lane = Profile.Lanes[0];
+		Profile.Lanes.Reset();
+		for (const EZoneLaneDirection Direction : FromRight)
+		{
+			Profile.Lanes.Add_GetRef(Lane).Direction = Direction;
+		}
+		return Profile;
+	};
+	constexpr EZoneLaneDirection Go = EZoneLaneDirection::Forward;
+	constexpr EZoneLaneDirection Come = EZoneLaneDirection::Backward;
+	const FZoneLaneProfile Wide = MakeLanes({Come, Come, Go, Go});
+	const FZoneLaneProfile Two = MakeLanes({Go, Come});
+	const double LaneWidth = Wide.Lanes[0].Width;
+	FZoneRoadConnectOptions Options;
+	FZoneRoadNetwork Network;
+	FZoneRoadPlan Plan;
+	FZoneRoadConnection Used;
+	const auto Reset = [&]
+	{
+		Network = FZoneRoadNetwork();
+		return Network.CreateRoad(Network.AddProfile(Wide), MakeLine(FVector(-6000, 0, 0), FVector::ZeroVector));
+	};
+	/** Draws a road and takes the best options, like the tool. */
+	const auto Draw = [&](const FVector& Start, const FVector& End, const FZoneLaneProfile& Lanes)
+	{
+		FZoneRoadPlanner Planner(Network, {Start, End}, Options);
+		FZoneRoadDrawing Drawing;
+		Drawing.Points = MakeLine(Start, End);
+		Drawing.Profile = Planner.AddProfile(Lanes);
+		FZoneRoadConnectionChoice Choice;
+		Choice.Update(Planner.FindConnections(Drawing, EZoneRoadEnd::Start), Options.MaxDistance);
+		Drawing.Start = Choice.GetSelected();
+		Planner.InheritLanes(Drawing, Drawing.Start, EZoneRoadEnd::Start);
+		Choice.Reset();
+		Choice.Update(Planner.FindConnections(Drawing, EZoneRoadEnd::End), Options.MaxDistance);
+		Drawing.End = Choice.GetSelected();
+		Used = Drawing.Start.Type != EZoneRoadConnectionType::None ? Drawing.Start : Drawing.End;
+		Plan = Planner.MakePlan(Drawing);
+		FZoneRoadPlanner::BuildPreview(Plan);
+		return Plan.IsPossible();
+	};
+	const auto Build = [&] { return Plan.IsPossible() && Network.ApplyChanges(Plan.Before, Plan.After); };
+	/** @return lanes of one road that are linked with exactly one lane of the other, and with nothing else outside of their road. -1 if one has more links. */
+	const auto CountPairs = [&](const FZoneRoadId Road, const FZoneRoadId Other)
+	{
+		int32 Count = 0;
+		const FString Prefix = FString::Printf(TEXT("%lld:"), Road.Value);
+		const FString OtherPrefix = FString::Printf(TEXT("%lld:"), Other.Value);
+		for (const TPair<FString, FLane>& Lane : BuildAll(Network, 0.0).GetLanes())
+		{
+			int32 NumLinks = 0;
+			for (const FString& Link : Lane.Value.Links)
+			{
+				NumLinks += Lane.Key.StartsWith(Prefix) && Link.StartsWith(OtherPrefix) ? 1 : 0;
+			}
+			if (NumLinks > 1)
+			{
+				return -1;
+			}
+			Count += NumLinks;
+		}
+		return Count;
+	};
+
+	// Aimed between the middle of one lane and that of the next: these two lanes
+	struct FAim
+	{
+		double Side;
+		int32 FirstLane;
+	};
+	for (const FAim& Aim : {FAim{1.9, 0}, FAim{0.6, 0}, FAim{0.4, 1}, FAim{-0.4, 1}, FAim{-0.6, 2}, FAim{-2.5, 2}})
+	{
+		for (const bool bFromEnd : {true, false})
+		{
+			const FZoneRoadId Main = Reset();
+			const FVector At(50, Aim.Side * LaneWidth, 0);
+			const FVector Away(5000, Aim.Side * LaneWidth, 0);
+			const FString What = FString::Printf(TEXT("Aimed %.1f lanes to the side, drawn %s"), Aim.Side, bFromEnd ? TEXT("away") : TEXT("towards it"));
+			TestTrue(What, (bFromEnd ? Draw(At, Away, Two) : Draw(Away, At, Two)) && Used.Type == EZoneRoadConnectionType::Continue && Used.FirstLane == Aim.FirstLane && Used.NumLanes == 2 && !Used.bAllLanes);
+			TestTrue(What + TEXT(": no junction"), Build() && Network.GetRoads().Num() == 2);
+			TestEqual(What + TEXT(": lane for lane"), CountPairs(Plan.NewRoads[0], Main), 2);
+			const TArray<FZoneLaneDesc>& Lanes = Network.FindProfile(Network.FindRoad(Plan.NewRoads[0])->Profile)->Lanes;
+			for (int32 Index = 0; Index < 2; ++Index)
+			{
+				const bool bSame = Lanes[bFromEnd ? Index : 1 - Index].Direction == Wide.Lanes[Aim.FirstLane + Index].Direction;
+				TestTrue(What + TEXT(": the directions of the other road"), Lanes.Num() == 2 && bSame == bFromEnd);
+			}
+		}
+	}
+
+	// The rest of the lanes are for another road, and then none are left
+	FZoneRoadId Main = Reset();
+	TestTrue(TEXT("Two of four"), Draw(FVector(50, 1.0 * LaneWidth, 0), FVector(5000, 2500, 0), Two) && Build());
+	const FZoneRoadId First = Plan.NewRoads[0];
+	TestTrue(TEXT("Not in lanes that are taken"), Draw(FVector(50, 0.5 * LaneWidth, 0), FVector(5000, -2500, 0), Two) && Used.FirstLane == 2 && Build());
+	const FZoneRoadId Second = Plan.NewRoads[0];
+	TestTrue(TEXT("A fork without a junction"), Network.GetRoads().Num() == 3 && CountPairs(First, Main) == 2 && CountPairs(Second, Main) == 2 && CountPairs(First, Second) == 0);
+	{
+		const FZoneRoadPlanner Planner(Network, {FVector::ZeroVector}, Options);
+		for (const FZoneRoadConnection& Option : Planner.FindConnections(FVector(50, 0, 0), EZoneRoadEnd::Start, Network.FindRoad(First)->Profile))
+		{
+			TestTrue(TEXT("Nothing more at this end"), Option.Type != EZoneRoadConnectionType::Continue && Option.Type != EZoneRoadConnectionType::RoadEnd);
+		}
+	}
+
+	// Lanes that roads go on in cannot be taken away behind them. More lanes are no problem.
+	const auto ChangeLane = [&](const double Side)
+	{
+		const FZoneRoadPlanner Planner(Network, {FVector(-6000, 0, 0), FVector::ZeroVector}, Options);
+		Plan = Planner.MakeLaneRemoval(Main, Planner.FindLaneAt(Main, FVector(-3000, Side * LaneWidth, 0)), 0, 99999);
+		return Plan.Problem;
+	};
+	TestTrue(TEXT("Lanes in use stay"), ChangeLane(1.5) == EZoneRoadProblem::NoWayOn && ChangeLane(-0.5) == EZoneRoadProblem::NoWayOn);
+	{
+		FZoneRoadStretch Stretch;
+		Stretch.Road = Main;
+		Stretch.To = 99999.0;
+		Stretch.Side = EZoneRoadSide::Right; // comes from the end
+		Plan = FZoneRoadPlanner(Network, {FVector(-6000, 0, 0), FVector::ZeroVector}, Options).MakeLanePlan({Stretch}, Network.FindRoad(First)->Profile);
+		TestTrue(TEXT("One more that comes back"), Build() && CountPairs(First, Main) == 2 && CountPairs(Second, Main) == 2);
+		Stretch.Side = EZoneRoadSide::Left; // leads to the end, where nothing goes on
+		Plan = FZoneRoadPlanner(Network, {FVector(-6000, 0, 0), FVector::ZeroVector}, Options).MakeLanePlan({Stretch}, Network.FindRoad(First)->Profile);
+		TestTrue(TEXT("Not one that leads nowhere"), Plan.Problem == EZoneRoadProblem::NoWayOn);
+	}
+
+	// More lanes than there are: always as many as were drawn, with their directions if they fit
+	struct FMore
+	{
+		const TCHAR* What;
+		TArray<EZoneLaneDirection> Other;
+		TArray<EZoneLaneDirection> Drawn;
+		TArray<EZoneLaneDirection> Expected;
+	};
+	const FMore Mores[] =
+	{
+		{TEXT("Two away on the wrong side"), {Go, Come}, {Come, Go, Go}, {Go, Go, Come}},
+		{TEXT("Two away on the right side"), {Go, Come}, {Go, Go, Come}, {Go, Go, Come}},
+		{TEXT("Two back"), {Go, Come}, {Come, Come, Go}, {Go, Come, Come}},
+		{TEXT("One more each way"), {Go, Come}, {Come, Come, Go, Go}, {Go, Go, Come, Come}},
+		{TEXT("Only away"), {Go, Come}, {Go, Go, Go}, {Go, Go, Come}},
+		{TEXT("Both ways out of a one way road"), {Go}, {Go, Come}, {Go, Go}},
+		{TEXT("Three each way out of two"), {Come, Come, Go, Go}, {Go, Go, Go, Come, Come, Come}, {Come, Come, Come, Go, Go, Go}},
+	};
+	for (const FMore& More : Mores)
+	{
+		for (const bool bFromEnd : {true, false})
+		{
+			for (const double Bend : {0.0, 2500.0})
+			{
+				const FString What = FString::Printf(TEXT("%s, drawn %s, %.0f to the side"), More.What, bFromEnd ? TEXT("away") : TEXT("towards it"), Bend);
+				const auto Turned = [&](TArray<EZoneLaneDirection> Lanes)
+				{
+					if (!bFromEnd)
+					{
+						Algo::Reverse(Lanes);
+						for (EZoneLaneDirection& Lane : Lanes)
+						{
+							Lane = Lane == Go ? Come : Go;
+						}
+					}
+					return Lanes;
+				};
+				Network = FZoneRoadNetwork();
+				Main = Network.CreateRoad(Network.AddProfile(MakeLanes(More.Other)), MakeLine(FVector(-6000, 0, 0), FVector::ZeroVector));
+				const FVector At(50, 0, 0);
+				const FVector Away(5000, Bend, 0);
+				const FZoneLaneProfile Lanes = MakeLanes(Turned(More.Drawn));
+				if (!TestTrue(What, (bFromEnd ? Draw(At, Away, Lanes) : Draw(Away, At, Lanes)) && Used.Type == EZoneRoadConnectionType::Continue
+					&& Used.NumExtraLanes == More.Drawn.Num() - More.Other.Num() && Build() && Network.GetRoads().Num() == 3))
+				{
+					continue;
+				}
+				const FZoneRoadId New = Plan.NewRoads[0];
+				const TArray<FZoneLaneDesc>& Built = Network.FindProfile(Network.FindRoad(New)->Profile)->Lanes;
+				const TArray<EZoneLaneDirection> Expected = Turned(More.Expected);
+				bool bSame = Built.Num() == Expected.Num();
+				for (int32 Index = 0; bSame && Index < Built.Num(); ++Index)
+				{
+					bSame = Built[Index].Direction == Expected[Index];
+				}
+				TestTrue(What + TEXT(": lanes"), bSame);
+				for (const FZoneRoadId Road : {Main, New})
+				{
+					int32 NoWayOn, NoWayIn;
+					CountDeadEnds(Network, Road, NoWayOn, NoWayIn);
+					TestTrue(What + TEXT(": every lane is connected"), NoWayOn == 0 && NoWayIn == 0);
+				}
+
+				// The lanes that both roads have lie in one line
+				const auto GetPlaces = [&](const FZoneRoadId Road, const EZoneRoadEnd End)
+				{
+					TArray<double> Places;
+					const FZoneLaneProfile& Profile = *Network.FindProfile(Network.FindRoad(Road)->Profile);
+					for (int32 Index = 0; Index < Profile.Lanes.Num(); ++Index)
+					{
+						Places.Add(UE::ZoneGraphRegions::GetLanePlace(*Network.FindRoad(Road), End, Profile, Index, 1).Y);
+					}
+					return Places;
+				};
+				const TArray<double> NewPlaces = GetPlaces(New, bFromEnd ? EZoneRoadEnd::Start : EZoneRoadEnd::End);
+				for (const double Place : GetPlaces(Main, EZoneRoadEnd::End))
+				{
+					TestTrue(What + TEXT(": straight on"), NewPlaces.ContainsByPredicate([Place](const double Other) { return FMath::Abs(Other - Place) < 1.0; }));
+				}
+			}
+		}
+	}
+	Network = FZoneRoadNetwork();
+	Main = Network.CreateRoad(Network.AddProfile(Two), MakeLine(FVector(-6000, 0, 0), FVector::ZeroVector));
+	Network.CreateRoad(Network.AddProfile(Two), MakeLine(FVector(500, -3000, 0), FVector(500, 3000, 0)));
+	TestTrue(TEXT("Not wider where another road lies"), !Draw(FVector(50, 0, 0), FVector(6000, 0, 0), MakeLanes({Go, Go, Come})) || Used.Type != EZoneRoadConnectionType::Continue);
+
+	// A road between two others
+	Main = Reset();
+	const FZoneRoadId Far = Network.CreateRoad(Network.AddProfile(Wide), MakeLine(FVector(6000, 0, 0), FVector(12000, 0, 0)));
+	TestTrue(TEXT("The far end takes the lanes that fit the start"), Draw(FVector(50, 0, 0), FVector(5950, 1.0 * LaneWidth, 0), Two) && Build()
+		&& CountPairs(Plan.NewRoads[0], Main) == 2 && CountPairs(Plan.NewRoads[0], Far) == 2);
+
+	// Anything else needs a junction, and nearly a right angle
+	Main = Reset();
+	TestTrue(TEXT("Not at 45 degrees"), !Draw(FVector(-3000, 100, 0), FVector(0, 3100, 0), Two) || Plan.Junctions.IsEmpty());
+	TestTrue(TEXT("Across"), Draw(FVector(-3000, 100, 0), FVector(-3000, 5000, 0), Two) && Used.Type == EZoneRoadConnectionType::RoadMiddle && Build() && Network.GetRoads().Num() == 4);
+	Main = Reset();
+	TestTrue(TEXT("Round a corner"), Draw(FVector(50, 0, 0), FVector(50, 5000, 0), Two) && Used.Type == EZoneRoadConnectionType::RoadEnd && Build() && Network.GetRoads().Num() == 3);
+
+	// Anywhere near an end, with any lanes: if the road goes on, every one of its lanes does, and nothing that was linked before is cut off
+	FRandomStream Random(5);
+	int32 NumContinued = 0;
+	int32 NumWidened = 0;
+	for (int32 Index = 0; Index < 200; ++Index)
+	{
+		if (Index % 4 == 0)
+		{
+			Main = Reset();
+		}
+		TArray<EZoneLaneDirection> Lanes;
+		for (int32 Count = Random.RandRange(1, 6); Count > 0; --Count)
+		{
+			Lanes.Add(Random.RandHelper(2) == 0 ? Go : Come);
+		}
+		const FVector At(Random.FRandRange(0.0, 200.0), Random.FRandRange(-2.5, 2.5) * LaneWidth, 0);
+		const FVector Away = At + FRotator(0, Random.FRandRange(-80.0, 80.0), 0).Vector() * Random.FRandRange(2000.0, 6000.0);
+		const int32 PairsBefore = [&]
+		{
+			int32 Count = 0;
+			for (const FZoneRoadId User : Network.FindRoadsOfLanes(FZoneRoadEndRef(Main, EZoneRoadEnd::End)))
+			{
+				Count += User.IsValid() ? 1 : 0;
+			}
+			return Count;
+		}();
+		const bool bDrawn = Random.RandHelper(2) == 0 ? Draw(At, Away, MakeLanes(Lanes)) : Draw(Away, At, MakeLanes(Lanes));
+		if (!bDrawn || Used.Type != EZoneRoadConnectionType::Continue || Used.Road != Main || !Build())
+		{
+			continue;
+		}
+		++NumContinued;
+		const int32 NumLanes = Network.FindProfile(Network.FindRoad(Plan.NewRoads[0])->Profile)->Lanes.Num();
+		TestEqual(TEXT("As many lanes as were drawn"), NumLanes, Lanes.Num());
+		if (Used.NumExtraLanes > 0)
+		{
+			++NumWidened;
+			for (const FZoneRoadId Road : {Main, Plan.NewRoads[0]})
+			{
+				int32 NoWayOn, NoWayIn;
+				CountDeadEnds(Network, Road, NoWayOn, NoWayIn);
+				TestTrue(TEXT("Every lane of a wider road is connected"), NoWayOn == 0 && NoWayIn == 0);
+			}
+			continue;
+		}
+		int32 Pairs = 0;
+		for (const FZoneRoadId User : Network.FindRoadsOfLanes(FZoneRoadEndRef(Main, EZoneRoadEnd::End)))
+		{
+			Pairs += User.IsValid() ? 1 : 0;
+		}
+		TestEqual(TEXT("Every lane goes on"), CountPairs(Plan.NewRoads[0], Main), NumLanes);
+		TestEqual(TEXT("So do those that did before"), Pairs, PairsBefore + NumLanes);
+	}
+	AddInfo(FString::Printf(TEXT("Random ends: %d of 200 go on, %d of them with more lanes"), NumContinued, NumWidened));
+	TestTrue(TEXT("Many fit"), NumContinued > 40 && NumWidened > 5);
+
+	// The tool
+	FTestWorldWrapper WorldWrapper;
+	if (!TestTrue(TEXT("World"), WorldWrapper.CreateTestWorld(EWorldType::Game)))
+	{
+		return false;
+	}
+	WorldWrapper.BeginPlayInTestWorld();
+	UZoneGraphRegionSubsystem* Subsystem = WorldWrapper.GetTestWorld()->GetSubsystem<UZoneGraphRegionSubsystem>();
+	const TStrongObjectPtr<UZoneRoadTool> Tool(NewObject<UZoneRoadTool>(WorldWrapper.GetTestWorld()));
+	Tool->Profile = FZoneLaneProfileRef(MakeOneWay());
+	Tool->bPlayerChoosesLanes = true;
+	Tool->Refresh(FVector::ZeroVector);
+	TestTrue(TEXT("First a lane, then a road"), !Tool->HasLanes() && !Tool->PlaceStartOrBuild() && Tool->Start.Options.IsEmpty());
+	Tool->ClickLane(0, F);
+	Tool->ClickLane(2, B);
+	Tool->ClickLane(3, B);
+	Tool->Refresh(FVector::ZeroVector);
+	TestTrue(TEXT("Start"), Tool->PlaceStartOrBuild());
+	Tool->Refresh(FVector(5000, 0, 0));
+	TestEqual(TEXT("Three lanes"), Tool->Plan.Preview.Num(), 3);
+	Tool->ClickLane(1, F);
+	Tool->ClickLane(1, B);
+	Tool->ClickLane(1, B);
+	Tool->Refresh(FVector(5000, 0, 0));
+	TestTrue(TEXT("Lanes can change while drawing"), Tool->HasStart());
+	while (Tool->Lanes.GetNumLanes() > 0)
+	{
+		const int32 Column = Tool->Lanes.GetColumns().IndexOfByPredicate([](const EZoneRoadLaneChoice Choice) { return Choice != EZoneRoadLaneChoice::None; });
+		Tool->ClickLane(Column, Tool->Lanes.GetColumns()[Column]);
+	}
+	Tool->Refresh(FVector(5000, 0, 0));
+	TestTrue(TEXT("No lanes, no road"), !Tool->CanBuild() && !Tool->PlaceStartOrBuild() && Tool->Plan.Preview.IsEmpty());
+	Tool->ClickLane(0, F);
+	Tool->ClickLane(2, B);
+	Tool->Refresh(FVector(5000, 0, 0));
+	TestTrue(TEXT("Built with the lanes that were chosen"), Tool->PlaceStartOrBuild() && Subsystem->GetNetwork().GetRoads().Num() == 1
+		&& Subsystem->GetNetwork().FindProfile(Subsystem->GetNetwork().GetRoads().CreateConstIterator()->Value.Profile)->Lanes.Num() == 2);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FZoneRoadAnyDrawingTest, "ZoneGraphRegions.AnyDrawing", EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+/** The tool as a player uses it, for thousands of frames: any lanes, the cursor in small steps, near ends, openings and other roads. Whatever is possible must hold together. */
+bool FZoneRoadAnyDrawingTest::RunTest(const FString& Parameters)
+{
+	using namespace UE::ZoneGraphRegions::Tests;
+	const FSettingsScope SettingsScope;
+	FTestWorldWrapper WorldWrapper;
+	if (!TestTrue(TEXT("World"), WorldWrapper.CreateTestWorld(EWorldType::Game)))
+	{
+		return false;
+	}
+	WorldWrapper.BeginPlayInTestWorld();
+	UZoneGraphRegionSubsystem* Subsystem = WorldWrapper.GetTestWorld()->GetSubsystem<UZoneGraphRegionSubsystem>();
+	TStrongObjectPtr<UZoneRoadTool> Tool(NewObject<UZoneRoadTool>(WorldWrapper.GetTestWorld()));
+	Tool->Profile = FZoneLaneProfileRef(MakeOneWay());
+	Tool->bPlayerChoosesLanes = true;
+
+	FZoneLaneProfile TwoWay = MakeOneWay();
+	TwoWay.Lanes[0].Width = 300.0f;
+	TwoWay.Lanes.Add_GetRef(FZoneLaneDesc(TwoWay.Lanes[0])).Direction = EZoneLaneDirection::Backward;
+	const auto MakeLevel = [&TwoWay]
+	{
+		FZoneRoadNetwork Network;
+		const FZoneLaneProfileRef Lanes = Network.AddProfile(TwoWay);
+		FZoneRoad Crossing = MakeLevelCrossing(FVector::ZeroVector);
+		for (FZoneRoadJunctionEntry& Entry : Crossing.Entries)
+		{
+			Entry.Profile = Lanes;
+		}
+		Crossing.Entries[2].Road = FZoneRoadEndRef(Network.CreateRoad(Lanes, MakeLine(FVector(-5000, 0, 0), FVector(-600, 0, 0))), EZoneRoadEnd::End);
+		Network.AddRoad(Crossing);
+		Network.CreateRoad(Lanes, MakeLine(FVector(2500, 0, 0), FVector(5000, 1500, 0)));
+		Network.CreateRoad(Lanes, MakeLine(FVector(-3000, 2500, 0), FVector(0, 3500, 0)));
+		return Network;
+	};
+
+	const auto ChooseLanes = [&Tool](const int32 Count, TFunctionRef<EZoneRoadLaneChoice()> GetDirection)
+	{
+		Tool->Lanes = FZoneRoadLaneSelection();
+		for (int32 Index = 0; Index < Count; ++Index)
+		{
+			Tool->ClickLane(Tool->Lanes.GetColumns().Num() - 1, GetDirection());
+		}
+	};
+
+	// Started where a road ends or at an opening, with the cursor still near it: the other end must not go to the same place
+	Subsystem->SetNetwork(MakeLevel());
+	const FVector EndOfRoad(5000, 1500, 0);
+	const FVector Opening(600, 0, 0);
+	int32 NumAway = 0;
+	for (const FVector& Place : {EndOfRoad, Opening})
+	{
+		for (const int32 NumLanes : {1, 2, 3})
+		{
+			ChooseLanes(NumLanes, [] { return EZoneRoadLaneChoice::Forward; });
+			for (const FVector& Offset : {FVector(0, 0, 0), FVector(70, 0, 0), FVector(-60, 40, 0), FVector(200, -300, 0)})
+			{
+				Tool->Cancel();
+				Tool->Refresh(Place + Offset);
+				Tool->PlaceStartOrBuild();
+				for (int32 X = -10; X <= 10; ++X)
+				{
+					for (int32 Y = -10; Y <= 10; ++Y)
+					{
+						Tool->Refresh(Place + FVector(X, Y, 0) * 70.0);
+						const FZoneRoadConnection Start = Tool->Start.GetSelected();
+						const FZoneRoadConnection End = Tool->End.GetSelected();
+						if (Start.Type != EZoneRoadConnectionType::None && Start.Type == End.Type && Start.Type != EZoneRoadConnectionType::Junction && Start.Type != EZoneRoadConnectionType::RoadMiddle)
+						{
+							TestFalse(TEXT("Not both ends at one place"), Start.Road == End.Road && Start.End == End.End && Start.Entry == End.Entry);
+						}
+						NumAway += Tool->CanBuild() && Start.Type != EZoneRoadConnectionType::None ? 1 : 0;
+					}
+				}
+			}
+		}
+	}
+	AddInfo(FString::Printf(TEXT("%d short roads away from their start"), NumAway));
+	TestTrue(TEXT("A short road can lead away from its start"), NumAway > 500);
+
+	FRandomStream Random(11);
+	int32 NumFrames = 0;
+	int32 NumPossible = 0;
+	int32 NumBuilt = 0;
+	for (int32 Index = 0; Index < 400; ++Index)
+	{
+		if (Index % 8 == 0)
+		{
+			Subsystem->SetNetwork(MakeLevel());
+		}
+		Tool->Cancel();
+		ChooseLanes(Random.RandRange(1, 5), [&Random] { return Random.RandHelper(2) == 0 ? EZoneRoadLaneChoice::Forward : EZoneRoadLaneChoice::Backward; });
+
+		// Near the end of a road or an opening, or anywhere
+		TArray<FVector> Places;
+		for (const TPair<FZoneRoadId, FZoneRoad>& Road : Subsystem->GetNetwork().GetRoads())
+		{
+			for (const FZoneRoadPoint& Point : Road.Value.Points)
+			{
+				Places.Add(Point.Position);
+			}
+			for (const FZoneRoadJunctionEntry& Entry : Road.Value.Entries)
+			{
+				Places.Add(Entry.Position);
+			}
+		}
+		const auto PickPlace = [&]
+		{
+			const FVector Near = Random.RandHelper(5) > 0 ? Places[Random.RandHelper(Places.Num())] : FVector(Random.FRandRange(-6000.0, 6000.0), Random.FRandRange(-5000.0, 5000.0), 0.0);
+			return Near + FVector(Random.FRandRange(-400.0, 400.0), Random.FRandRange(-400.0, 400.0), 0.0);
+		};
+		FVector Cursor = PickPlace();
+		Tool->Refresh(Cursor);
+		Tool->PlaceStartOrBuild();
+		for (int32 Leg = Random.RandRange(1, 3); Leg > 0; --Leg)
+		{
+			const FVector From = Cursor;
+			const FVector To = PickPlace();
+			const int32 Steps = Random.RandRange(4, 25);
+			for (int32 Step = 0; Step <= Steps; ++Step)
+			{
+				Cursor = FMath::Lerp(From, To, FMath::Square(static_cast<double>(Step) / Steps)); // slowly away from the start
+				Tool->Refresh(Cursor);
+				++NumFrames;
+				if (Tool->CanBuild())
+				{
+					++NumPossible;
+					for (const FZoneRoadId Id : Tool->Plan.NewRoads)
+					{
+						TestTrue(TEXT("Every new road is in the plan"), Tool->Plan.After.FindRoad(Id) != nullptr);
+					}
+				}
+				if (Random.RandHelper(12) == 0)
+				{
+					Tool->SelectNext();
+				}
+				if (Random.RandHelper(20) == 0)
+				{
+					Tool->SelectNextStart();
+				}
+			}
+			if (Leg > 1)
+			{
+				Tool->AddBend();
+			}
+		}
+		NumBuilt += Tool->CanBuild() && Tool->PlaceStartOrBuild() ? 1 : 0;
+	}
+	AddInfo(FString::Printf(TEXT("%d frames, %d possible, %d roads built"), NumFrames, NumPossible, NumBuilt));
+	TestTrue(TEXT("Many were built"), NumBuilt > 40);
+	Tool.Reset(); // it is in the world
+	WorldWrapper.DestroyTestWorld(true);
 	return true;
 }
 

@@ -1,6 +1,7 @@
 #include "ZoneRoadTool.h"
 #include "Engine/World.h"
 #include "ZoneGraphRegionSubsystem.h"
+#include "ZoneGraphSettings.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(ZoneRoadTool)
 
@@ -49,19 +50,41 @@ void UZoneRoadTool::RefreshDrawing(const FZoneRoadNetwork& Network)
 {
 	TArray<FVector> Positions = Places;
 	Positions.Add(LastCursor);
-	const FZoneRoadPlanner Planner(Network, Positions, Options);
+	Drawing = FZoneRoadDrawing();
+	FZoneLaneProfile Chosen;
+	FZoneRoadConnectOptions UsedOptions = Options;
+	if (bPlayerChoosesLanes)
+	{
+		if (const FZoneLaneProfile* Template = GetDefault<UZoneGraphSettings>()->GetLaneProfileByRef(Profile))
+		{
+			Chosen = Lanes.MakeProfile(*Template);
+		}
+		if (Chosen.Lanes.IsEmpty())
+		{
+			Start.Reset();
+			End.Reset();
+			return;
+		}
+		UsedOptions.bAddLanes &= Chosen.Lanes.Num() == 1; // more than one is a road of its own
+	}
+	FZoneRoadPlanner Planner(Network, Positions, UsedOptions);
+	const FZoneLaneProfileRef Drawn = bPlayerChoosesLanes ? Planner.AddProfile(Chosen) : Profile;
 	if (!HasStart())
 	{
 		// No direction yet, so nothing can be ruled out
-		Start.Update(Planner.FindConnections(LastCursor, EZoneRoadEnd::Start, Profile), Options.MaxDistance);
+		Start.Update(Planner.FindConnections(LastCursor, EZoneRoadEnd::Start, Drawn), Options.MaxDistance);
 		return;
 	}
 	Drawing.Points = FZoneRoadNetwork::MakeSmoothPoints(Positions);
-	Drawing.Profile = Profile;
+	Drawing.Profile = Drawn;
 	Drawing.Tags = Tags;
 	Start.Update(Planner.FindConnections(Drawing, EZoneRoadEnd::Start), Options.MaxDistance);
-	End.Update(Planner.FindConnections(Drawing, EZoneRoadEnd::End), Options.MaxDistance);
 	Drawing.Start = Start.GetSelected();
+	if (Drawing.Start.Problem == EZoneRoadProblem::None)
+	{
+		Planner.InheritLanes(Drawing, Drawing.Start, EZoneRoadEnd::Start); // the end has to go with these
+	}
+	End.Update(Planner.FindConnections(Drawing, EZoneRoadEnd::End), Options.MaxDistance);
 	Drawing.End = End.GetSelected();
 	Plan = Planner.MakePlan(Drawing);
 	FZoneRoadPlanner::BuildPreview(Plan);
@@ -111,6 +134,10 @@ bool UZoneRoadTool::PlaceStartOrBuild()
 	}
 	if (!HasStart())
 	{
+		if (!HasLanes())
+		{
+			return false;
+		}
 		Places.Add(LastCursor);
 		return true;
 	}

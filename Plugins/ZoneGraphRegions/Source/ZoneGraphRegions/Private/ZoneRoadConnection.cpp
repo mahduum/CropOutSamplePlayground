@@ -110,6 +110,19 @@ FVector GetOutward(const FZoneRoad& Road, const EZoneRoadEnd End)
 	return End == EZoneRoadEnd::Start ? -Road.GetForward(End) : Road.GetForward(End);
 }
 
+FVector GetLanePlace(const FZoneRoad& Road, const EZoneRoadEnd End, const FZoneLaneProfile& Profile, const int32 First, const int32 Num)
+{
+	// Lanes are listed from the right edge to the left one
+	double FromRight = 0.0;
+	for (int32 Index = 0; Index < First + Num; ++Index)
+	{
+		FromRight += Profile.Lanes[Index].Width * (Index < First ? 1.0 : 0.5);
+	}
+	const FZoneRoadPoint& Point = Road.GetEndPoint(End);
+	const FVector Right = FVector::CrossProduct(Point.Up, Road.GetForward(End)).GetSafeNormal();
+	return Point.Position + Right * (Profile.GetLanesTotalWidth() * 0.5 - FromRight);
+}
+
 bool FitsOpening(const FZoneRoadNetwork& Network, const FZoneLaneProfileRef& Ref, const EZoneRoadEnd End, const FZoneRoadJunctionEntry& Entry)
 {
 	const FZoneLaneProfile* Profile = Network.FindProfile(Ref);
@@ -338,7 +351,25 @@ bool FZoneRoadNetwork::ApplyChanges(const FZoneRoadNetwork& Before, const FZoneR
 			LaneTags.Remove(Id);
 		}
 	}
-	Profiles.Append(After.Profiles);
+	// Only lanes that are used: a plan also tries others
+	const auto AddUsedProfile = [this, &After](const FZoneLaneProfileRef& Profile)
+	{
+		if (const FZoneRoadProfile* Made = After.Profiles.Find(Profile.ID))
+		{
+			Profiles.Add(Profile.ID, *Made);
+		}
+	};
+	for (const FZoneRoadId Id : After.Changed)
+	{
+		if (const FZoneRoad* Road = Roads.Find(Id))
+		{
+			AddUsedProfile(Road->Profile);
+			for (const FZoneRoadJunctionEntry& Entry : Road->Entries)
+			{
+				AddUsedProfile(Entry.Profile);
+			}
+		}
+	}
 	LastRoadId = After.LastRoadId;
 	Changed.Append(After.Changed);
 	return true;

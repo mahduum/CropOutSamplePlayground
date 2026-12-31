@@ -1,4 +1,5 @@
 #include "ZoneRoadDemoPlayerController.h"
+#include "Blueprint/GameViewportSubsystem.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "EnhancedInputComponent.h"
@@ -7,6 +8,7 @@
 #include "GameFramework/Pawn.h"
 #include "InputActionValue.h"
 #include "ZoneRoadDemoView.h"
+#include "ZoneRoadLaneSelector.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(ZoneRoadDemoPlayerController)
 
@@ -15,6 +17,7 @@ AZoneRoadDemoPlayerController::AZoneRoadDemoPlayerController()
 	bShowMouseCursor = true;
 	bAutoManageActiveCameraTarget = true;
 	ViewClass = AZoneRoadDemoView::StaticClass();
+	LaneSelectorClass = UZoneRoadLaneSelector::StaticClass();
 }
 
 void AZoneRoadDemoPlayerController::BeginPlay()
@@ -23,6 +26,7 @@ void AZoneRoadDemoPlayerController::BeginPlay()
 	Tool = NewObject<UZoneRoadTool>(this);
 	Tool->Profile = RoadProfile;
 	Tool->Options = ConnectOptions;
+	Tool->bPlayerChoosesLanes = true;
 
 	const TActorIterator<AZoneRoadDemoView> Found(GetWorld());
 	View = Found ? *Found : ViewClass ? GetWorld()->SpawnActor<AZoneRoadDemoView>(ViewClass) : nullptr;
@@ -41,9 +45,42 @@ void AZoneRoadDemoPlayerController::BeginPlay()
 			Input->AddMappingContext(InputContext, 0);
 		}
 	}
+	UGameViewportSubsystem* Viewport = UGameViewportSubsystem::Get();
+	if (IsLocalPlayerController() && LaneSelectorClass && Viewport)
+	{
+		LaneSelector = NewObject<UZoneRoadLaneSelector>(this, LaneSelectorClass);
+		LaneSelector->SetTool(Tool);
+		FGameViewportWidgetSlot Slot;
+		Slot.Anchors = FAnchors(0.5f, 1.0f);
+		Slot.Alignment = FVector2D(0.5, 1.0);
+		Slot.Offsets = FMargin(0.0f, -30.0f, 0.0f, 0.0f);
+		Viewport->AddWidgetForPlayer(LaneSelector, GetLocalPlayer(), Slot);
+	}
 	FInputModeGameAndUI Mode;
 	Mode.SetHideCursorDuringCapture(false);
 	SetInputMode(Mode);
+}
+
+void AZoneRoadDemoPlayerController::EndPlay(const EEndPlayReason::Type Reason)
+{
+	if (LaneSelector)
+	{
+		if (UGameViewportSubsystem* Viewport = UGameViewportSubsystem::Get())
+		{
+			Viewport->RemoveWidget(LaneSelector);
+		}
+		LaneSelector = nullptr;
+	}
+	Super::EndPlay(Reason);
+}
+
+void AZoneRoadDemoPlayerController::UpdateLaneSelector()
+{
+	const ESlateVisibility Wanted = Tool->GetMode() == EZoneRoadToolMode::Build ? ESlateVisibility::Visible : ESlateVisibility::Collapsed;
+	if (LaneSelector && LaneSelector->GetVisibility() != Wanted)
+	{
+		LaneSelector->SetVisibility(Wanted);
+	}
 }
 
 void AZoneRoadDemoPlayerController::SetupInputComponent()
@@ -85,10 +122,15 @@ void AZoneRoadDemoPlayerController::PlayerTick(const float DeltaTime)
 {
 	// Input first: a click does what the player saw in the last frame
 	Super::PlayerTick(DeltaTime);
-	FVector Cursor;
-	if (Tool && FindCursor(Cursor))
+	if (!Tool)
 	{
-		Tool->Refresh(Cursor);
+		return;
+	}
+	UpdateLaneSelector();
+	const bool bOverInterface = !CursorOverride && LaneSelector && LaneSelector->IsHovered();
+	if (bOverInterface || FindCursor(LastCursor))
+	{
+		Tool->Refresh(LastCursor);
 		if (View)
 		{
 			View->ShowTool(*Tool);

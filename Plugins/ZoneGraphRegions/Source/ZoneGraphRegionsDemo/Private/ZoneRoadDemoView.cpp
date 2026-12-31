@@ -98,6 +98,7 @@ AZoneRoadDemoView::AZoneRoadDemoView()
 		{EZoneRoadDemoLayer::NewRoad, FLinearColor(0.05f, 0.65f, 0.15f)},
 		{EZoneRoadDemoLayer::Problem, FLinearColor(0.75f, 0.05f, 0.04f)},
 		{EZoneRoadDemoLayer::Removed, FLinearColor(0.90f, 0.30f, 0.02f)},
+		{EZoneRoadDemoLayer::NewArrows, FLinearColor(0.95f, 0.95f, 0.95f)},
 	};
 }
 
@@ -168,7 +169,10 @@ void AZoneRoadDemoView::ShowRoads()
 			// The lanes of a junction cross each other: a little lower than the roads, one above the other
 			const double Height = Layer == EZoneRoadDemoLayer::Junctions ? 4.0 + (Index % 16) * 0.3 : 10.0;
 			AddStrip(Meshes[Layer], Points, Ups, Lane.Width - Gap, Height);
-			AddArrows(Meshes[EZoneRoadDemoLayer::Arrows], Points, Ups, Lane.Width, 14.0, ArrowDistance);
+			if (Layer != EZoneRoadDemoLayer::Junctions)
+			{
+				AddArrows(Meshes[EZoneRoadDemoLayer::Arrows], Points, Ups, Lane.Width, 14.0, ArrowDistance);
+			}
 		}
 	}
 	for (TPair<EZoneRoadDemoLayer, FDynamicMesh3>& Mesh : Meshes)
@@ -186,17 +190,28 @@ void AZoneRoadDemoView::ShowTool(const UZoneRoadTool& Tool)
 	const bool bRemove = Tool.GetMode() == EZoneRoadToolMode::Remove;
 	const EZoneRoadDemoLayer Shown = bRemove ? EZoneRoadDemoLayer::Removed : Tool.Plan.IsPossible() ? EZoneRoadDemoLayer::NewRoad : EZoneRoadDemoLayer::Problem;
 	FDynamicMesh3 Mesh = MakeMesh();
+	FDynamicMesh3 Arrows = MakeMesh();
 	for (const FZoneRoadPreviewLane& Lane : Tool.Plan.Preview)
 	{
 		if (Lane.bHighlight)
 		{
 			AddStrip(Mesh, Lane.Points, Lane.Ups, Lane.Width - Gap, 20.0);
+			if (!bRemove && !Tool.Plan.Junctions.Contains(Lane.Road))
+			{
+				AddArrows(Arrows, Lane.Points, Lane.Ups, Lane.Width, 24.0, ArrowDistance);
+			}
 		}
 	}
 	if (!bRemove && Tool.Plan.Preview.IsEmpty() && Tool.Drawing.Points.Num() > 1)
 	{
 		// No lanes for what cannot be built, so only the road as it was drawn
 		const FZoneLaneProfile* Profile = GetDefault<UZoneGraphSettings>()->GetLaneProfileByRef(Tool.Profile);
+		FZoneLaneProfile Chosen;
+		if (Tool.bPlayerChoosesLanes && Profile)
+		{
+			Chosen = Tool.Lanes.MakeProfile(*Profile);
+			Profile = &Chosen;
+		}
 		TArray<FVector> Points;
 		constexpr int32 Steps = 16;
 		for (int32 Index = 0; Index + 1 < Tool.Drawing.Points.Num(); ++Index)
@@ -218,5 +233,9 @@ void AZoneRoadDemoView::ShowTool(const UZoneRoadTool& Tool)
 		{
 			Component->SetMesh(Layer == Shown ? MoveTemp(Mesh) : MakeMesh());
 		}
+	}
+	if (UDynamicMeshComponent* Component = LayerMeshes.FindRef(EZoneRoadDemoLayer::NewArrows))
+	{
+		Component->SetMesh(MoveTemp(Arrows));
 	}
 }

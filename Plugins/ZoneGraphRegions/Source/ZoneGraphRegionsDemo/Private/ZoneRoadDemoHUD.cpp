@@ -7,11 +7,11 @@
 
 #define LOCTEXT_NAMESPACE "ZoneRoadDemo"
 
-FText AZoneRoadDemoHUD::GetText(const EZoneRoadConnectionType Type)
+FText AZoneRoadDemoHUD::GetText(const FZoneRoadConnection& Option)
 {
-	switch (Type)
+	switch (Option.Type)
 	{
-	case EZoneRoadConnectionType::Continue: return LOCTEXT("Continue", "Continue this road");
+	case EZoneRoadConnectionType::Continue: return Option.NumExtraLanes > 0 ? LOCTEXT("ContinueWider", "Continue this road with more lanes") : Option.bAllLanes ? LOCTEXT("Continue", "Continue this road") : LOCTEXT("ContinueLanes", "Continue the lanes at the cursor");
 	case EZoneRoadConnectionType::Opening: return LOCTEXT("Opening", "Use the free opening of the crossing");
 	case EZoneRoadConnectionType::RoadEnd: return LOCTEXT("RoadEnd", "New junction at the end of this road");
 	case EZoneRoadConnectionType::RoadMiddle: return LOCTEXT("RoadMiddle", "New junction in the middle of this road");
@@ -35,6 +35,7 @@ FText AZoneRoadDemoHUD::GetText(const EZoneRoadProblem Problem)
 	case EZoneRoadProblem::LanesDoNotFit: return LOCTEXT("LanesDoNotFit", "the lanes do not fit together");
 	case EZoneRoadProblem::OnlyLane: return LOCTEXT("OnlyLane", "it is the only lane, remove the road instead");
 	case EZoneRoadProblem::NoWayOn: return LOCTEXT("NoWayOn", "another lane would lead nowhere");
+	case EZoneRoadProblem::NotSquare: return LOCTEXT("NotSquare", "a junction needs nearly a right angle");
 	case EZoneRoadProblem::Gone: return LOCTEXT("Gone", "what it was connected to has changed");
 	default: return FText::GetEmpty();
 	}
@@ -47,7 +48,7 @@ void AZoneRoadDemoHUD::AddChoice(const FText& Title, const FZoneRoadConnectionCh
 	{
 		const FZoneRoadConnection& Option = Choice.Options[Index];
 		const bool bBlocked = Option.Problem != EZoneRoadProblem::None;
-		FString Text = (Index == Choice.Selected ? TEXT("  > ") : TEXT("     ")) + GetText(Option.Type).ToString();
+		FString Text = (Index == Choice.Selected ? TEXT("  > ") : TEXT("     ")) + GetText(Option).ToString();
 		if (bBlocked)
 		{
 			Text += TEXT(": ") + GetText(Option.Problem).ToString();
@@ -118,7 +119,11 @@ void AZoneRoadDemoHUD::DrawHUD()
 	else
 	{
 		Lines.Add({LOCTEXT("Build", "BUILD ROADS").ToString(), TextColor});
-		if (!Tool->HasStart())
+		if (!Tool->HasLanes())
+		{
+			Lines.Add({LOCTEXT("ChooseLane", "Choose the direction of a lane below").ToString(), SelectedColor});
+		}
+		else if (!Tool->HasStart())
 		{
 			Lines.Add({LOCTEXT("SetStart", "Click where the road starts").ToString(), TextColor});
 			AddChoice(LOCTEXT("StartOptions", "Start (right click for the next one)"), Tool->Start, Lines);

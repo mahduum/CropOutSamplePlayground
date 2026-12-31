@@ -17,6 +17,7 @@ enum class EZoneRoadDemoLayer : uint8
 	NewRoad,
 	Problem,
 	Removed,
+	NewArrows,
 };
 
 /** Draws the lanes that are published and the plan of the tool as flat strips. A game would show meshes instead, made from the same data. */
@@ -49,7 +50,7 @@ protected:
 	UPROPERTY(EditAnywhere, Category = Look, meta = (ClampMin = 0, ForceUnits = "cm"))
 	double Gap = 20.0;
 
-	/** Of the arrows that show the direction of the lanes. */
+	/** Of the arrows that show the direction of the lanes. Junctions have none: their lanes cross each other. */
 	UPROPERTY(EditAnywhere, Category = Look, meta = (ClampMin = 100, ForceUnits = "cm"))
 	double ArrowDistance = 800.0;
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "UObject/Object.h"
+#include "ZoneRoadLaneSelection.h"
 #include "ZoneRoadPlanner.h"
 #include "ZoneRoadTool.generated.h"
 
@@ -66,6 +67,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Zone Road Tool")
 	ZONEGRAPHREGIONS_API bool EndRemoval();
 
+	/** Chooses the lanes of new roads, see FZoneRoadLaneSelection. Works at any time, also while a road is drawn. */
+	UFUNCTION(BlueprintCallable, Category = "Zone Road Tool")
+	void ClickLane(const int32 Column, const EZoneRoadLaneChoice Direction) { Lanes.Click(Column, Direction); }
+
+	/** @return false as long as the player has to choose a lane first. */
+	UFUNCTION(BlueprintPure, Category = "Zone Road Tool")
+	bool HasLanes() const { return !bPlayerChoosesLanes || Lanes.GetNumLanes() > 0; }
+
 	UFUNCTION(BlueprintPure, Category = "Zone Road Tool")
 	bool HasStart() const { return !Places.IsEmpty(); }
 
@@ -79,7 +88,14 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Zone Road Tool")
 	bool HasRoadToRemove() const { return RemovedRoad.IsValid(); }
 
-	/** Lanes of the road that is drawn. */
+	/** New roads have the lanes that were chosen in Lanes. Otherwise they have those of the profile. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Zone Road Tool")
+	bool bPlayerChoosesLanes = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Zone Road Tool")
+	FZoneRoadLaneSelection Lanes;
+
+	/** Lanes of the road that is drawn. If the player chooses the lanes, it says how wide a lane is in each direction and which tags it has. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Zone Road Tool")
 	FZoneLaneProfileRef Profile;
 

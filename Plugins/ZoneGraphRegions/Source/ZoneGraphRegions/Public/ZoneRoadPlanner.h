@@ -23,6 +23,10 @@ struct FZoneRoadDrawing
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = ZoneRoad)
 	FZoneGraphTagMask Tags = FZoneGraphTagMask::None;
 
+	/** The road has to have exactly these lanes. Otherwise their directions change if they do not fit the road or opening that an end goes on into. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = ZoneRoad)
+	bool bKeepLanes = false;
+
 	/** What to do at the ends. They move to the place of the connection. */
 	UPROPERTY(BlueprintReadWrite, Category = ZoneRoad)
 	FZoneRoadConnection Start;
@@ -134,8 +138,18 @@ public:
 	ZONEGRAPHREGIONS_API ~FZoneRoadPlanner();
 	UE_NONCOPYABLE(FZoneRoadPlanner);
 
-	/** All ways to connect one end of a new road at this place, best first, the loose end last. Whether they are possible depends on the drawing. */
-	ZONEGRAPHREGIONS_API TArray<FZoneRoadConnection> FindConnections(const FVector& Position, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile) const;
+	/** Makes lanes usable for drawings, see FZoneRoadNetwork::AddProfile. */
+	ZONEGRAPHREGIONS_API FZoneLaneProfileRef AddProfile(const FZoneLaneProfile& Lanes);
+
+	/**
+	 * All ways to connect one end of a new road at this place, best first, the loose end last. Whether they are possible depends on the drawing.
+	 * Where another road ends, the new one goes on in as many of its lanes as it has itself: those next to each other that are nearest to the place and free.
+	 * If it has more, it goes on in all of them, and lanes with the same direction are doubled until it has all of its own.
+	 */
+	ZONEGRAPHREGIONS_API TArray<FZoneRoadConnection> FindConnections(const FVector& Position, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile, const bool bKeepLanes = false) const;
+
+	/** Gives the drawing the lanes of what this end goes on into, and keeps them for the other end. Nothing happens if the connection has no lanes to go on in. */
+	ZONEGRAPHREGIONS_API void InheritLanes(FZoneRoadDrawing& Drawing, const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd) const;
 
 	/** The same for a road that is drawn, with the problem of each option. Every end is judged alone, as if the other one stayed loose and nothing was crossed. */
 	ZONEGRAPHREGIONS_API TArray<FZoneRoadConnection> FindConnections(const FZoneRoadDrawing& Drawing, const EZoneRoadEnd NewEnd) const;
@@ -191,6 +205,14 @@ private:
 
 	FZoneRoadPlan MakePlan(const FZoneRoadDrawing& Drawing, const bool bConnectCrossings, const bool bCheckOverlaps) const;
 	bool GetPlace(const FZoneRoadConnection& Connection, FVector& OutPlace) const;
+	FZoneLaneProfile GetInheritedLanes(const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd) const;
+	FZoneLaneProfile GetFittedLanes(const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile, FVector2D& OutExtraWidth) const;
+	EZoneRoadProblem MakeRoomToWiden(TArray<FZoneRoadPoint>& Points, const EZoneRoadEnd NewEnd, const FZoneRoadConnection& Connection, const FVector2D& ExtraWidth) const;
+	bool IsWideningBlocked(const FZoneRoadPlan& Plan, const FZoneRoadId Junction, FVector& OutPlace) const;
+	bool CanInherit(const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile, const bool bKeepLanes) const;
+	bool FindLanesToContinue(const FVector& Position, const EZoneRoadEnd NewEnd, const FZoneLaneProfileRef& Profile, const bool bKeepLanes, FZoneRoadConnection& Connection) const;
+	EZoneRoadProblem CheckAngles(const FNode& Node) const;
+	bool KeepsLanesOf(const FZoneRoadNetwork& After, const FZoneRoadEndRef& OldEnd, const FZoneRoadEndRef& NewEnd) const;
 	FZoneRoadConnection ResolveJunction(const FZoneRoadConnection& Connection, const FZoneRoadDrawing& Drawing, const EZoneRoadEnd NewEnd) const;
 	EZoneRoadProblem AlignEnd(TArray<FZoneRoadPoint>& Points, const EZoneRoadEnd NewEnd, const FZoneRoadConnection& Connection) const;
 	EZoneRoadProblem AddEndNode(const FZoneRoadConnection& Connection, const EZoneRoadEnd NewEnd, TArray<FPart>& Parts, TArray<FNode>& Nodes) const;
@@ -209,7 +231,9 @@ private:
 	bool IsOnRoad(const FZoneRoadDrawing& Drawing, const EZoneRoadEnd NewEnd) const;
 
 	FZoneRoadConnectOptions Options;
-	FZoneRoadNetwork Local;
+
+	/** The roads nearby. They never change; mutable only because lanes that a new road inherits are added to its profiles. */
+	mutable FZoneRoadNetwork Local;
 	TMap<FZoneRoadId, TSharedRef<const FZoneRoadPath>> Paths;
 	TArray<FZoneRoadId> Ids;
 };

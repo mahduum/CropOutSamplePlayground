@@ -12,6 +12,7 @@ public class ZoneGraphRegionsDemo : ModuleRules
 			"Core",
 			"CoreUObject",
 			"Engine",
+			"UMG",
 			"ZoneGraph",
 			"ZoneGraphRegions"
 		});
@@ -21,7 +22,9 @@ public class ZoneGraphRegionsDemo : ModuleRules
 			"EnhancedInput",
 			"GeometryCore",
 			"GeometryFramework",
-			"InputCore"
+			"InputCore",
+			"Slate",
+			"SlateCore"
 		});
 	}
 }

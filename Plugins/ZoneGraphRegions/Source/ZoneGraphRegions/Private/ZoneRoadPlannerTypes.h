@@ -39,6 +39,9 @@ struct FZoneRoadArm
 	/** Away from the junction. */
 	FVector Direction;
 	double Width = 0.0;
+
+	/** Belongs to the road that is drawn. */
+	bool bNew = false;
 };
 
 /** A place where the new road is connected with a junction. */

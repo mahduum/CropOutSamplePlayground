@@ -520,6 +520,45 @@ FZoneRoadPlan FZoneRoadPlanner::MakeLaneRemoval(const FZoneRoadId Id, const int3
 	return Plan;
 }
 
+/**
+ * Whether roads that went on in only some lanes of this one still do after its lanes were changed. No junction keeps them together, only that the lanes meet.
+ * @param OldEnd before the change, `NewEnd` the same place after it.
+ */
+bool FZoneRoadPlanner::KeepsLanesOf(const FZoneRoadNetwork& After, const FZoneRoadEndRef& OldEnd, const FZoneRoadEndRef& NewEnd) const
+{
+	const FZoneLaneProfileRef& OldProfile = Local.FindRoad(OldEnd.Road)->Profile;
+	const TArray<FZoneRoadId> Users = Local.FindRoadsOfLanes(OldEnd);
+	const TArray<FZoneRoadId> NewUsers = After.FindRoadsOfLanes(NewEnd);
+	const FZoneLaneProfileRef& NewProfile = After.FindRoad(NewEnd.Road)->Profile;
+	const TArray<FZoneLaneDesc>& NewLanes = After.FindProfile(NewProfile)->Lanes;
+	bool bAny = false;
+	for (int32 Index = 0; Index < Users.Num(); ++Index)
+	{
+		if (!Users[Index].IsValid())
+		{
+			continue;
+		}
+		bAny = true;
+		const int32 NewIndex = After.FindLaneIndex(NewProfile, Local.GetLaneId(OldProfile, Index));
+		if (!NewUsers.IsValidIndex(NewIndex) || !NewUsers[NewIndex].IsValid())
+		{
+			return false;
+		}
+	}
+
+	// A new lane that leads out here needs a lane to go on in as well, if the others have one
+	const int32 NumOld = Local.FindProfile(OldProfile)->Lanes.Num();
+	const EZoneLaneDirection Out = NewEnd.End == EZoneRoadEnd::End ? EZoneLaneDirection::Forward : EZoneLaneDirection::Backward;
+	for (int32 Index = 0; bAny && NewLanes.Num() > NumOld && Index < NewLanes.Num(); ++Index)
+	{
+		if (NewLanes[Index].Direction == Out && !NewUsers[Index].IsValid() && Local.FindLaneIndex(OldProfile, After.GetLaneId(NewProfile, Index)) == INDEX_NONE)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 EZoneRoadProblem FZoneRoadPlanner::ChangeLanes(TArray<FLaneChange>& Lanes, FZoneRoadPlan& Plan, FVector& OutPlace) const
 {
 	using namespace UE::ZoneGraphRegions;
@@ -581,6 +620,12 @@ EZoneRoadProblem FZoneRoadPlanner::ChangeLanes(TArray<FLaneChange>& Lanes, FZone
 			if ((bStart ? Parts[PartIndex].StartNode : Parts[PartIndex].EndNode) != INDEX_NONE || Plan.After.FindJunctionOf(Ref).IsValid() || Ends.Num() < 2)
 			{
 				continue; // junctions follow their roads
+			}
+
+			if (Local.FindRoadsOfLanes(Ref).ContainsByPredicate([&](const FZoneRoadId User)
+				{ return User.IsValid() && !Local.HaveSameLanes(Local.FindRoad(User)->Profile, Local.FindRoad(Ref.Road)->Profile); }))
+			{
+				continue; // goes on in some of its lanes only: checked below
 			}
 
 			// The road went on here without a junction. Now the lanes differ, so it needs one.
@@ -660,6 +705,19 @@ EZoneRoadProblem FZoneRoadPlanner::ChangeLanes(TArray<FLaneChange>& Lanes, FZone
 	for (const FNode& Node : Nodes)
 	{
 		Plan.Junctions.Add(Plan.After.CreateJunction(Node.Ends, Options.JunctionTags, Options.Routing));
+	}
+	for (int32 Index = 0; Index < Lanes.Num(); ++Index)
+	{
+		const FPart& Part = Parts[Lanes[Index].Part];
+		for (const EZoneRoadEnd End : {EZoneRoadEnd::Start, EZoneRoadEnd::End})
+		{
+			const FZoneRoadEndRef NewEnd(Plan.NewRoads[Index], End);
+			const bool bReached = Lanes[Index].Piece == (End == EZoneRoadEnd::Start ? 0 : Part.Pieces.Num() - 1);
+			if (bReached && !Plan.After.FindJunctionOf(NewEnd).IsValid() && !KeepsLanesOf(Plan.After, FZoneRoadEndRef(Lanes[Index].Stretch.Road, End), NewEnd))
+			{
+				return Fail(EZoneRoadProblem::NoWayOn, Plan.After.FindRoad(NewEnd.Road)->GetEndPoint(End).Position);
+			}
+		}
 	}
 
 	if (!Lanes.ContainsByPredicate([](const FLaneChange& Lane) { return !Lane.bRemove; }))

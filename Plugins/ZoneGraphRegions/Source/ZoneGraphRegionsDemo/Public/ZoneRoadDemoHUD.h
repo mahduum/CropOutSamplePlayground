@@ -15,7 +15,7 @@ public:
 	virtual void DrawHUD() override;
 	//~ End AHUD interface
 
-	static FText GetText(const EZoneRoadConnectionType Type);
+	static FText GetText(const FZoneRoadConnection& Option);
 	static FText GetText(const EZoneRoadProblem Problem);
 
 protected:

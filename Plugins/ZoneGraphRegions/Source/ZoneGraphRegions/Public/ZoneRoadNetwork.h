@@ -70,6 +70,16 @@ struct ZONEGRAPHREGIONS_API FZoneRoadNetwork
 	 */
 	bool RemoveLane(const FZoneRoadId Id, const int32 Lane);
 
+	/**
+	 * Makes lanes usable for roads of this network, without changing the profiles of the project.
+	 * @param Lanes Name and ID are those of the designer's profile they were made from.
+	 * @return the profile of the project that has exactly these lanes, or one of this network.
+	 */
+	FZoneLaneProfileRef AddProfile(const FZoneLaneProfile& Lanes);
+
+	/** @return for each lane of a road the road that its lane goes on in at this end without a junction, or an invalid id. */
+	TArray<FZoneRoadId> FindRoadsOfLanes(const FZoneRoadEndRef& End) const;
+
 	/** @return permanent id of a lane, see FZoneLaneKey::Lane, or -1. */
 	int32 GetLaneId(const FZoneLaneProfileRef& Profile, const int32 Lane) const;
 

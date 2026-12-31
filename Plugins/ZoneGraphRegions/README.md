@@ -52,7 +52,9 @@ const FZoneRoadId Side = Roads->CreateConnectedRoad(Profile, SidePoints, Tags, F
 
 `CreateConnectedRoad` picks the best connections and makes a junction with every road it crosses. To let a player choose, use the tool below.
 
-- Road ends that nearly meet join by themselves, if their profiles fit and the angle is small. Everything else needs a junction.
+- Road ends that nearly meet join by themselves, if their profiles fit and the angle is small.
+- Lanes that meet exactly are linked too, so a road can go on in only some lanes of a wider one. No junction is needed for that, and several roads can share a wide end.
+- Everything else needs a junction. `CreateConnectedRoad` and the tool only make one if the roads meet at nearly a right angle (*Max Skew*, 30 degrees off at most).
 - Junctions follow the ends of their roads.
 - A road that cannot be built changes nothing. `EZoneRoadProblem` says why: too short, an angle or turn that is too sharp (*Lane Connection Angle* in the Zone Graph settings), through a junction, lanes that do not fit, or it would lie on another road or on itself.
 - `AddLane` and `RemoveLane` make a part of a road wider or narrower, see below.
@@ -79,7 +81,16 @@ Tool->BeginRemoval();         // mouse button down ...
 Tool->EndRemoval();           // ... and up: the whole road, or the part the cursor went along
 ```
 
-- **Options:** each end lists every way to connect it: continue a road, use a free opening, a new junction at the end or in the middle of a road, join a junction, or stay loose. If the road is drawn alongside another one and partly on it, the first option is to add a lane to that road. The best possible one is selected until the player selects another, which then stays while the cursor moves. Options that do not work are listed with their problem.
+- **Lanes:** with `bPlayerChoosesLanes` the player chooses the lanes of new roads (`FZoneRoadLaneSelection`): a column for each lane, with both directions.
+  - It starts with one free column. Once a lane is chosen, there is a free column on both sides. Free columns next to each other become one. Free columns are not built.
+  - Without a lane nothing can be built. `Tool->Profile` then only says how wide lanes are and which tags they have.
+  - Without the option every road has the lanes of `Tool->Profile`.
+- **Going on where a road ends:** always lane for lane. The new road always has as many lanes as the player chose. With as many as the other road or fewer there is no junction: the new road goes on in as many neighbouring lanes as it has itself, those nearest to the cursor that are free, and takes over their width, direction and tags. With two lanes at the end of a road with four, the cursor chooses between 1-2, 2-3 and 3-4.
+  - With more lanes, a piece as long as *Lane Taper* widens the road. All lanes of the other road go on straight, and lanes with the same direction are doubled towards the edge. Directions that were chosen in an order that does not fit follow the other road: two forward and one back always give two and one, on the side of the road where that road has them.
+  - A direction that the other road does not have cannot be connected, so those lanes get the direction it has.
+  - If the start took over lanes, the end only fits lanes that match them.
+  - Lanes that another road goes on in cannot be removed.
+- **Options:** each end lists every way to connect it: continue a road or some of its lanes, use a free opening, a new junction at the end or in the middle of a road, join a junction, or stay loose. If the road is drawn alongside another one and partly on it, the first option is to add a lane to that road (if the player chooses lanes: only with a single lane). The best possible one is selected until the player selects another, which then stays while the cursor moves. Options that do not work are listed with their problem.
 - **Plan:** `FZoneRoadPlanner` makes the edit on a copy of the roads nearby and builds its lanes for the preview. Applying the plan copies the result back as one edit, so the game gets exactly what was shown. If the roads changed in the meantime the plan is refused.
 - **Width:** roads may not overlap by more than *Overlap Tolerance*. Roads with *Clear Height* between them do not touch. With *Connect Crossings* off, a road may pass over others.
 - **Adding a lane:** the road gets one more lane along the drawing, on the side where it was drawn. The lanes it has stay where they are, and agents stay on them.
@@ -97,10 +108,11 @@ Tool->EndRemoval();           // ... and up: the whole road, or the part the cur
 
 ## Example
 
-The module `ZoneGraphRegionsDemo` is a small game around the tool: Enhanced Input, a list of the options on screen, and flat strips for the lanes. Nothing depends on it, so it can be taken out of the plugin. To use it, make Blueprints of `ZoneRoadDemoPlayerController` (input assets, lane profile) and `ZoneRoadDemoGameMode`. In the Cropout project this is `/Game/ZoneRoads/L_ZoneRoads`.
+The module `ZoneGraphRegionsDemo` is a small game around the tool: Enhanced Input, a list of the options on screen, buttons for the lanes, and flat strips for the lanes. The buttons are a widget of their own, `ZoneRoadLaneSelector`: make a Blueprint of it for other colors and sizes, or place it in your own interface and give it the tool. Nothing depends on it, so it can be taken out of the plugin. To use it, make Blueprints of `ZoneRoadDemoPlayerController` (input assets, lane profile) and `ZoneRoadDemoGameMode`. In the Cropout project this is `/Game/ZoneRoads/L_ZoneRoads`.
 
 | Input | |
 |---|---|
+| Arrows at the bottom | lanes of new roads: click to choose a direction, again to free it |
 | Click | start, then build |
 | Shift + click | bend |
 | Right click, Q | next option at the end, at the start; when removing, right click switches between road and lane |

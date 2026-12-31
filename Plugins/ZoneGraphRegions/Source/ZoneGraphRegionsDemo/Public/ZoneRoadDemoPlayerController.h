@@ -7,6 +7,7 @@
 class AZoneRoadDemoView;
 class UInputAction;
 class UInputMappingContext;
+class UZoneRoadLaneSelector;
 
 /** Mouse and keys for UZoneRoadTool, seen from above. Make a Blueprint of it for the input assets and the lanes of the roads. */
 UCLASS()
@@ -19,6 +20,7 @@ public:
 
 	//~ Begin AActor interface
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 	//~ End AActor interface
 
 	//~ Begin APlayerController interface
@@ -27,6 +29,7 @@ public:
 	//~ End APlayerController interface
 
 	UZoneRoadTool* GetRoadTool() const { return Tool; }
+	UZoneRoadLaneSelector* GetLaneSelector() const { return LaneSelector; }
 
 	/** Used instead of the place under the mouse, for tests. */
 	TOptional<FVector> CursorOverride;
@@ -66,6 +69,7 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = Input)
 	TObjectPtr<UInputAction> ZoomAction;
 
+	/** How wide lanes are and which tags they have. The player chooses how many a road has and where they lead. */
 	UPROPERTY(EditDefaultsOnly, Category = Roads)
 	FZoneLaneProfileRef RoadProfile;
 
@@ -75,6 +79,10 @@ protected:
 	/** Shows the roads. Only used if the level has none. */
 	UPROPERTY(EditDefaultsOnly, Category = Roads)
 	TSubclassOf<AZoneRoadDemoView> ViewClass;
+
+	/** Buttons for the lanes of new roads. Make a Blueprint of it for other colors and sizes. */
+	UPROPERTY(EditDefaultsOnly, Category = Interface)
+	TSubclassOf<UZoneRoadLaneSelector> LaneSelectorClass;
 
 	/** Height above the ground at the start. */
 	UPROPERTY(EditDefaultsOnly, Category = Camera, meta = (ClampMin = 100, ForceUnits = "cm"))
@@ -105,12 +113,19 @@ private:
 	void OnZoom(const struct FInputActionValue& Value);
 	bool FindCursor(FVector& OutPosition) const;
 	void PlaceCamera();
+	void UpdateLaneSelector();
 
 	UPROPERTY(Transient)
 	TObjectPtr<UZoneRoadTool> Tool;
 
 	UPROPERTY(Transient)
 	TObjectPtr<AZoneRoadDemoView> View;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UZoneRoadLaneSelector> LaneSelector;
+
+	/** The road stays where it was while the mouse is over the interface. */
+	FVector LastCursor = FVector::ZeroVector;
 
 	/** Place on the ground the camera looks at. */
 	FVector Focus = FVector::ZeroVector;

@@ -199,6 +199,90 @@ bool FZoneRoadNetwork::HaveSameLanes(const FZoneLaneProfileRef& A, const FZoneLa
 	return UE::ZoneGraphRegions::HaveSameLanes(A.ID, FindProfile(A), B.ID, FindProfile(B), [this](const FGuid& Id) { return Profiles.Contains(Id); });
 }
 
+/** The same lanes get the same id on every machine. */
+static FGuid GetContentId(const FZoneRoadProfile& Lanes)
+{
+	FString Content = Lanes.Profile.ID.ToString();
+	for (int32 Index = 0; Index < Lanes.LaneIds.Num(); ++Index)
+	{
+		const FZoneLaneDesc& Desc = Lanes.Profile.Lanes[Index];
+		Content += FString::Printf(TEXT(";%d,%.4f,%d,%u"), Lanes.LaneIds[Index], Desc.Width, static_cast<int32>(Desc.Direction), Desc.Tags.GetValue());
+	}
+	return FGuid::NewDeterministicGuid(Content);
+}
+
+FZoneLaneProfileRef FZoneRoadNetwork::AddProfile(const FZoneLaneProfile& Lanes)
+{
+	const UZoneGraphSettings& Settings = *GetDefault<UZoneGraphSettings>();
+	const FZoneLaneProfile* Original = Settings.GetLaneProfileByID(Lanes.ID);
+	if (!Original || Original->Lanes != Lanes.Lanes)
+	{
+		Original = Settings.GetLaneProfiles().FindByPredicate([&Lanes](const FZoneLaneProfile& Other) { return Other.Lanes == Lanes.Lanes; });
+	}
+	if (Original)
+	{
+		return FZoneLaneProfileRef(*Original);
+	}
+	FZoneRoadProfile Made;
+	Made.Profile = Lanes;
+	for (int32 Index = 0; Index < Lanes.Lanes.Num(); ++Index)
+	{
+		Made.LaneIds.Add(Index);
+	}
+	FZoneLaneProfileRef Result(Lanes);
+	Result.ID = GetContentId(Made);
+	Profiles.Add(Result.ID, MoveTemp(Made));
+	return Result;
+}
+
+TArray<FZoneRoadId> FZoneRoadNetwork::FindRoadsOfLanes(const FZoneRoadEndRef& End) const
+{
+	using namespace UE::ZoneGraphRegions;
+	const FZoneRoad* Road = Roads.Find(End.Road);
+	const FZoneLaneProfile* Profile = Road && Road->Type == EZoneRoadType::Road ? FindProfile(Road->Profile) : nullptr;
+	TArray<FZoneRoadId> Result;
+	if (!Profile)
+	{
+		return Result;
+	}
+	Result.SetNum(Profile->Lanes.Num());
+	const double SnapDistance = GetDefault<UZoneGraphSettings>()->GetBuildSettings().ConnectionSnapDistance;
+	const FVector& Place = Road->GetEndPoint(End.End).Position;
+	for (const TPair<FZoneRoadId, FZoneRoad>& Other : Roads)
+	{
+		const FZoneLaneProfile* OtherProfile = Other.Value.Type == EZoneRoadType::Road ? FindProfile(Other.Value.Profile) : nullptr;
+		for (const EZoneRoadEnd OtherEnd : {EZoneRoadEnd::Start, EZoneRoadEnd::End})
+		{
+			if (!OtherProfile || FZoneRoadEndRef(Other.Key, OtherEnd) == End)
+			{
+				continue;
+			}
+			const double Distance = FVector::Dist(Other.Value.GetEndPoint(OtherEnd).Position, Place);
+			if (Distance > (Profile->GetLanesTotalWidth() + OtherProfile->GetLanesTotalWidth()) * 0.5)
+			{
+				continue;
+			}
+			if (Distance <= SnapDistance && HaveSameLanes(Road->Profile, Other.Value.Profile))
+			{
+				Result.Init(Other.Key, Result.Num()); // the ends snap to each other
+				return Result;
+			}
+			for (int32 Lane = 0; Lane < Profile->Lanes.Num(); ++Lane)
+			{
+				for (int32 OtherLane = 0; OtherLane < OtherProfile->Lanes.Num(); ++OtherLane)
+				{
+					if (Profile->Lanes[Lane].Direction != EZoneLaneDirection::None && OtherProfile->Lanes[OtherLane].Direction != EZoneLaneDirection::None
+						&& FVector::DistSquared(GetLanePlace(*Road, End.End, *Profile, Lane), GetLanePlace(Other.Value, OtherEnd, *OtherProfile, OtherLane)) < FMath::Square(LaneLinkDistance))
+					{
+						Result[Lane] = Other.Key;
+					}
+				}
+			}
+		}
+	}
+	return Result;
+}
+
 bool FZoneRoadNetwork::AddLane(const FZoneRoadId Id, const int32 Lane, const EZoneRoadSide Side)
 {
 	const FZoneRoad* Road = Roads.Find(Id);
@@ -346,16 +430,13 @@ bool FZoneRoadNetwork::SetLanes(const FZoneRoadId Id, FZoneRoadProfile&& Lanes, 
 	// Exactly the lanes of the designer again?
 	const FZoneLaneProfile* Original = GetDefault<UZoneGraphSettings>()->GetLaneProfileByRef(Road.Profile);
 	bool bOriginal = Original && Original->Lanes == Lanes.Profile.Lanes;
-	FString Content = Lanes.Profile.ID.ToString();
 	for (int32 Index = 0; Index < Lanes.LaneIds.Num(); ++Index)
 	{
-		const FZoneLaneDesc& Desc = Lanes.Profile.Lanes[Index];
-		Content += FString::Printf(TEXT(";%d,%.4f,%d,%u"), Lanes.LaneIds[Index], Desc.Width, static_cast<int32>(Desc.Direction), Desc.Tags.GetValue());
 		bOriginal &= Lanes.LaneIds[Index] == Index;
 	}
 	if (!bOriginal)
 	{
-		Road.Profile.ID = FGuid::NewDeterministicGuid(Content);
+		Road.Profile.ID = GetContentId(Lanes);
 		Profiles.Add(Road.Profile.ID, MoveTemp(Lanes));
 	}
 	Changed.Add(Id);

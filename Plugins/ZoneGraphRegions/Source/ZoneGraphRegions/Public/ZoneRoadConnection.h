@@ -8,7 +8,7 @@ UENUM(BlueprintType)
 enum class EZoneRoadConnectionType : uint8
 {
 	None,		// The end stays loose.
-	Continue,	// Goes on where another road ends, without a junction.
+	Continue,	// Goes on where another road ends: lane for lane, in all of its lanes or in those at the cursor. With more lanes than it has, a short piece widens the road.
 	Opening,	// Opening of a crossing that a designer made and nothing uses.
 	RoadEnd,	// New junction where one or more roads end.
 	RoadMiddle,	// New junction somewhere along a road.
@@ -32,6 +32,7 @@ enum class EZoneRoadProblem : uint8
 	Gone,				// What it was to be connected to has changed.
 	OnlyLane,			// The road has no other lane, so the road itself has to be removed.
 	NoWayOn,			// A lane would end at a junction from which nothing leads on.
+	NotSquare,			// Junctions need roads that meet at nearly a right angle, see Max Skew.
 };
 
 /** One way to connect the end of a new road. It does not matter who made the other road. */
@@ -57,6 +58,21 @@ struct FZoneRoadConnection
 	/** Continue and road end: which end. */
 	UPROPERTY(BlueprintReadOnly, Category = ZoneRoad)
 	EZoneRoadEnd End = EZoneRoadEnd::Start;
+
+	/** Continue: the lanes that go on, as a range in the profile of the other road. The new road always has as many lanes as were drawn, and their directions if they fit these. */
+	UPROPERTY(BlueprintReadOnly, Category = ZoneRoad)
+	int32 FirstLane = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = ZoneRoad)
+	int32 NumLanes = 0;
+
+	/** Continue: false if the other road has more lanes than those. */
+	UPROPERTY(BlueprintReadOnly, Category = ZoneRoad)
+	bool bAllLanes = true;
+
+	/** Continue: how many lanes the new road has more than the other one. */
+	UPROPERTY(BlueprintReadOnly, Category = ZoneRoad)
+	int32 NumExtraLanes = 0;
 
 	/** Add a lane: on which side of the other road. */
 	UPROPERTY(BlueprintReadOnly, Category = ZoneRoad)
@@ -94,7 +110,11 @@ struct FZoneRoadConnectOptions
 
 	/** Largest bend with which a road may continue another one or go into an opening. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = ZoneRoad, meta = (ClampMin = 0, ClampMax = 90, ForceUnits = "deg"))
-	float MaxBend = 45.0f;
+	float MaxBend = 60.0f;
+
+	/** How far from a right angle roads may meet at a junction. Where one road ends, a road at a smaller angle continues its lanes instead. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = ZoneRoad, meta = (ClampMin = 0, ClampMax = 70, ForceUnits = "deg"))
+	float MaxSkew = 30.0f;
 
 	/** Radius of the corners of new junctions. Made smaller if the roads are too short for it. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = ZoneRoad, meta = (ClampMin = 0, ForceUnits = "cm"))
@@ -120,7 +140,7 @@ struct FZoneRoadConnectOptions
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = ZoneRoad)
 	bool bAddLanes = true;
 
-	/** Length of the piece in which a road gets wider where an added lane begins or ends. */
+	/** Length of the piece in which a road gets wider: where an added lane begins or ends, and where a new road goes on with more lanes. Shorter if there is no room. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = ZoneRoad, meta = (ClampMin = 100, ForceUnits = "cm"))
 	double LaneTaper = 1000.0;
 

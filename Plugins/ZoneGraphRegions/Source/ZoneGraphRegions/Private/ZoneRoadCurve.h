@@ -35,6 +35,9 @@ namespace UE::ZoneGraphRegions
 /** Shorter pieces of road have no usable direction. */
 constexpr double MinRoadLength = 10.0;
 
+/** Lane ends closer than this are linked, the same value as in FZoneGraphBuilder::ConnectLanes. */
+constexpr double LaneLinkDistance = 2.0;
+
 /** Ends closer than this can be merged. */
 constexpr double MergeDistance = 25.0;
 
@@ -73,6 +76,12 @@ double GetAngle(const FVector& A, const FVector& B);
 
 /** @return direction in which the road leaves through its end. */
 FVector GetOutward(const FZoneRoad& Road, const EZoneRoadEnd End);
+
+/**
+ * @param First index in the profile of the road.
+ * @return the middle of some neighbouring lanes at the end of a road.
+ */
+FVector GetLanePlace(const FZoneRoad& Road, const EZoneRoadEnd End, const FZoneLaneProfile& Profile, const int32 First, const int32 Num = 1);
 
 /** @return true if a road with these lanes can come through an opening with this end. */
 bool FitsOpening(const FZoneRoadNetwork& Network, const FZoneLaneProfileRef& Ref, const EZoneRoadEnd End, const FZoneRoadJunctionEntry& Entry);

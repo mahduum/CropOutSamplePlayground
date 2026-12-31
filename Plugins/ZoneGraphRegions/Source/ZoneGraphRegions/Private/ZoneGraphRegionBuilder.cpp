@@ -6,13 +6,11 @@
 #include "ZoneGraphRegionStorage.h"
 #include "ZoneGraphRegionsSettings.h"
 #include "ZoneGraphSettings.h"
+#include "ZoneRoadCurve.h"
 #include "ZoneRoadNetwork.h"
 
 namespace UE::ZoneGraphRegions
 {
-/** Lanes closer than this are linked, the same value as in FZoneGraphBuilder::ConnectLanes. */
-constexpr double ConnectionTolerance = 2.0;
-
 constexpr double LaneEndCellSize = 100.0;
 
 /** Points of a road closer than this are one point. */
@@ -516,13 +514,13 @@ template <typename FunctionType>
 void FZoneGraphRegionBuilder::ForEachLaneEndNear(const FVector& Position, FunctionType&& Function) const
 {
 	using namespace UE::ZoneGraphRegions;
-	ForEachCell(Position, ConnectionTolerance, LaneEndCellSize, [&](const FIntVector& Cell)
+	ForEachCell(Position, LaneLinkDistance, LaneEndCellSize, [&](const FIntVector& Cell)
 	{
 		for (auto It = LaneEndGrid.CreateConstKeyIterator(Cell); It; ++It)
 		{
 			const FLaneEnd& End = It.Value();
 			const FBuiltRoad& Road = Roads[End.Road];
-			if (FVector::DistSquared(Road.Geometry->GetLaneEnd(End.Lane, End.bStart), Position) < FMath::Square(ConnectionTolerance))
+			if (FVector::DistSquared(Road.Geometry->GetLaneEnd(End.Lane, End.bStart), Position) < FMath::Square(LaneLinkDistance))
 			{
 				Function(End, Road);
 			}
