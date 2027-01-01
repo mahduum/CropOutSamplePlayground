@@ -6,6 +6,8 @@
 #include "Mass/CropoutNavigation.h"
 #include "Mass/CropoutMassTypes.h"
 #include "Mass/CropoutVillagerAvatar.h"
+#include "Mass/CropoutVillagerProcessors.h"
+#include "Mass/CropoutWorkAccess.h"
 #include "Mass/EntityFragments.h"
 #include "MassCommonFragments.h"
 #include "MassEntityConfigAsset.h"
@@ -18,6 +20,7 @@
 #include "MassStateTreeSubsystem.h"
 #include "MassStateTreeTypes.h"
 #include "NavigationSystem.h"
+#include "Segments/CropoutSegmentVillagers.h"
 #include "StateTreeInstanceData.h"
 
 bool UCropoutVillagerSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
@@ -183,6 +186,43 @@ void UCropoutVillagerSubsystem::SpawnNow(const FCropoutVillagerRecord& Record)
 	Villagers.Add(Spawned[0]);
 }
 
+bool UCropoutVillagerSubsystem::RemoveVillager(const FMassEntityHandle Villager, FCropoutVillagerRecord& OutRecord, int32& OutAppearanceSeed)
+{
+	const FMassEntityManager* EntityManager = GetEntityManager();
+	UMassSpawnerSubsystem* Spawner = UWorld::GetSubsystem<UMassSpawnerSubsystem>(GetWorld());
+	if (!EntityManager || !Spawner || EntityManager->RequiresDeferredCommands() || !Villagers.Contains(Villager) || !EntityManager->IsEntityActive(Villager))
+	{
+		return false;
+	}
+	{
+		const FMassEntityView View(*EntityManager, Villager);
+		OutRecord.Location = View.GetFragmentData<FTransformFragment>().GetTransform().GetLocation();
+		OutRecord.Job = View.GetFragmentData<FCropoutVillagerFragment>().Job;
+		OutAppearanceSeed = View.GetFragmentData<FCropoutVillagerVisualFragment>().AppearanceSeed;
+	}
+	if (UCropoutWorkAccessSubsystem* WorkAccess = UWorld::GetSubsystem<UCropoutWorkAccessSubsystem>(GetWorld()))
+	{
+		WorkAccess->Leave(Villager);
+	}
+	// Observers do the rest: the engine stops the StateTree (ExitState of the running tasks) and returns the avatar to its pool,
+	// UCropoutVillagerGridRemover empties the grid cell and the place.
+	Spawner->DestroyEntities({Villager});
+	Villagers.RemoveSwap(Villager);
+	return true;
+}
+
+void UCropoutVillagerSubsystem::LeaveGrid(const FMassEntityHandle Villager)
+{
+	const FMassEntityManager* EntityManager = GetEntityManager();
+	FCropoutVillagerGridCellFragment* Cell = EntityManager && EntityManager->IsEntityActive(Villager)
+		? FMassEntityView(*EntityManager, Villager).GetFragmentDataPtr<FCropoutVillagerGridCellFragment>() : nullptr;
+	if (Cell && Cell->bInGrid)
+	{
+		Grid.Remove(FCropoutGridItem{Villager}, Cell->Cell);
+		Cell->bInGrid = false;
+	}
+}
+
 bool UCropoutVillagerSubsystem::IsValidJob(const FName Job) const
 {
 	return !Job.IsNone() && JobTable && JobTable->GetRowMap().Contains(Job);
@@ -285,6 +325,11 @@ TArray<FCropoutVillagerRecord> UCropoutVillagerSubsystem::GetVillagerRecords() c
 				FCropoutVillagerRecord& Record = Records.AddDefaulted_GetRef();
 				Record.Location = View.GetFragmentData<FTransformFragment>().GetTransform().GetLocation();
 				Record.Job = View.GetFragmentData<FCropoutVillagerFragment>().Job;
+				if (const FCropoutBelowGroundFragment& Below = View.GetFragmentData<FCropoutBelowGroundFragment>(); Below.bBelow)
+				{
+					Record.Location = Below.Surface;
+					Record.bBelowGround = true;
+				}
 			}
 		}
 	}

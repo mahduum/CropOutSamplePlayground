@@ -3,6 +3,7 @@
 #include "Mass/CropoutVillagerProcessors.h"
 #include "Mass/CropoutWorkAccess.h"
 #include "Mass/EntityFragments.h"
+#include "Segments/CropoutSegmentVillagers.h"
 #include "MassActorSubsystem.h"
 #include "MassEntityTemplateRegistry.h"
 #include "MassEntityUtils.h"
@@ -24,6 +25,9 @@ void UCropoutVillagerTrait::BuildTemplate(FMassEntityTemplateBuildContext& Build
 	BuildContext.AddFragment<FCropoutAccessFragment>();
 	// Its place in the grid the player selects villagers with.
 	BuildContext.AddFragment<FCropoutVillagerGridCellFragment>();
+
+	// Its way through the tunnels while it is below ground.
+	BuildContext.AddFragment<FCropoutBelowGroundFragment>();
 
 	// Values written here are the start values that every new villager is created with. Values that differ from villager to
 	// villager (position, saved job) are set after spawning, in UCropoutVillagerSubsystem::SpawnNow.

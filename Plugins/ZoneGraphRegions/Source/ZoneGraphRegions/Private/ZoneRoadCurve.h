@@ -26,6 +26,17 @@ struct FZoneRoadPath
 	FBox Bounds = FBox(ForceInit);
 
 private:
+	/**
+	 * Finds the straight piece of the path that lies at a distance from the start.
+	 *
+	 * In geometry a chord is the straight line between two points of a curve. The road is a curve, but it is stored as the points
+	 * in Positions, so what lies between two neighbouring points is a chord. Everything that asks for a place on the road
+	 * (GetPosition, GetDirection, FindCurve) first needs the chord it is on.
+	 *
+	 * @param Along  distance from the start, measured along the chords. Before the start or behind the end: the first or last chord.
+	 * @param OutTime  where on the chord: 0 at its first point, 1 at its second
+	 * @return index of the first point of the chord, the second one is the next
+	 */
 	int32 FindChord(const double Along, double& OutTime) const;
 };
 

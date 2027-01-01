@@ -11,6 +11,7 @@
 #include "Mass/CropoutVillagerSubsystem.h"
 #include "Mass/CropoutWorldSubsystem.h"
 #include "Mass/EntityFragments.h"
+#include "Mutants/CropoutMutantSubsystem.h"
 #include "MassActorSubsystem.h"
 #include "MassCommonFragments.h"
 #include "MassMovementFragments.h"
@@ -39,6 +40,15 @@ namespace
 	const FMassStateTreeExecutionContext& ToMass(const FStateTreeExecutionContext& Context)
 	{
 		return static_cast<const FMassStateTreeExecutionContext&>(Context);
+	}
+
+	/** The mutants under the island may hear it. */
+	void MakeNoise(const FStateTreeExecutionContext& Context, const FVector& Location, const FName Label)
+	{
+		if (UCropoutMutantSubsystem* Mutants = UWorld::GetSubsystem<UCropoutMutantSubsystem>(Context.GetWorld()))
+		{
+			Mutants->ReportWork(Location, Label);
+		}
 	}
 }
 
@@ -682,6 +692,7 @@ EStateTreeRunStatus FCropoutGatherTask::EnterState(FStateTreeExecutionContext& C
 		{
 			return Finish(Context, EStateTreeRunStatus::Failed);
 		}
+		MakeNoise(Context, TargetLocation, World.GetFirstLabel(Target.Entity));
 	}
 	else
 	{
@@ -776,6 +787,10 @@ EStateTreeRunStatus FCropoutFarmTask::EnterState(FStateTreeExecutionContext& Con
 	if (!bReady || !GetTargetLocation(Context, Crop, CropLocation) || !World.BeginWork(Crop.Entity, Duration))
 	{
 		return Finish(Context, EStateTreeRunStatus::Failed); // another villager was faster
+	}
+	if (Data.bHarvest)
+	{
+		MakeNoise(Context, CropLocation, Data.HarvestTag); // looking after a crop is silent
 	}
 
 	Data.Remaining = Duration;

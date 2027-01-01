@@ -34,7 +34,12 @@ struct FCropoutVillagerRecord
 
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Cropout|Villager")
 	FName Job;
+
+	/** In the tunnels. Location is then the place on the surface where it went down. Not saved. */
+	bool bBelowGround = false;
 };
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FCropoutVillagerRemoved, int32, VillagersLeft);
 
 /**
  * Blueprint access to the villager entities.
@@ -59,6 +64,20 @@ public:
 	/** Sends a villager to an actor. It takes the job named by the actor's first tag, if that is a job. */
 	UFUNCTION(BlueprintCallable, Category = "Cropout|Villager")
 	void CommandVillager(ACropoutVillagerAvatar* Avatar, AActor* Target);
+
+	/** A villager has left the village for good. The game is saved now: raised by whoever took it, once it is noted where it is. */
+	UPROPERTY(BlueprintAssignable, Category = "Cropout|Villager")
+	FCropoutVillagerRemoved OnVillagerRemoved;
+
+	/**
+	 * Takes a villager out of the game. It gives back its work slot, its spot in a line, its place and its avatar. Not while Mass
+	 * processes (RequiresDeferredCommands). The caller raises OnVillagerRemoved.
+	 * @return false if it does not exist any more, or if Mass is processing
+	 */
+	bool RemoveVillager(FMassEntityHandle Villager, FCropoutVillagerRecord& OutRecord, int32& OutAppearanceSeed);
+
+	/** Any villager, to read what all of them share. Invalid if there is none. */
+	FMassEntityHandle GetAnyVillager() const { return Villagers.IsEmpty() ? FMassEntityHandle() : Villagers[0]; }
 
 	/** Location and job of every villager, for saving. */
 	UFUNCTION(BlueprintCallable, Category = "Cropout|Villager")
@@ -87,6 +106,8 @@ public:
 	 */
 	const FCropoutEntityGrid& GetGrid() const { return Grid; }
 	FCropoutEntityGrid& GetMutableGrid() { return Grid; }
+	/** A villager that goes below ground cannot be selected or hunted on the surface. */
+	void LeaveGrid(FMassEntityHandle Villager);
 
 	/**
 	 * Places where villagers stand or are going to stand. A villager takes one when it chooses where to walk, so the next one

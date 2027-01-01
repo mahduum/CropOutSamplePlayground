@@ -21,21 +21,6 @@
 
 namespace
 {
-	/**
-	 * Custom data of one instance, in the order the material reads it. The first four belong to the AnimToTexture material
-	 * functions, the rest to the M_VillagerInstanced materials. Only floats, Mass copies this as a plain array.
-	 */
-	struct FVillagerInstanceData
-	{
-		float TimeOffset = 0.f;
-		float PlayRate = 1.f;
-		float StartFrame = 0.f;
-		float EndFrame = 0.f;
-		float SkinRandom = 0.f;
-		float OutfitShift = 0.f;
-		float HairRange = 0.f;
-	};
-
 	/** Where a bone is at one moment of a clip, relative to the mesh component. */
 	FTransform GetBoneTransform(const UAnimSequence& Sequence, const FName BoneName, const float Time)
 	{
@@ -76,6 +61,16 @@ namespace
 				OutEvents.Add(Event);
 			}
 		}
+	}
+}
+
+FCropoutVillagerInstanceData::FCropoutVillagerInstanceData(const FCropoutBakedClip& Clip, const float ClipStartTime, const float Random)
+	: StartFrame(Clip.StartFrame), EndFrame(Clip.EndFrame), SkinRandom(Random), OutfitShift(Random), HairRange(Random)
+{
+	if (Clip.IsValid())
+	{
+		// The material plays frame (time + offset) modulo length and needs an offset >= 0.
+		TimeOffset = Clip.Length - FMath::Fmod(ClipStartTime, Clip.Length);
 	}
 }
 
@@ -266,11 +261,8 @@ void UCropoutInstancedAnimationProcessor::Execute(FMassEntityManager& EntityMana
 			const int32 JobIndex = Looks.FindJob(Villager.Job);
 			const bool bMoving = MoveTargets[It].GetCurrentAction() == EMassMovementAction::Move;
 			const FCropoutBakedClip& Clip = Looks.SelectClip(JobIndex, Villager, Action, bMoving);
-			// The same random numbers as BP_VillagerAvatar.OnVillagerAssigned, so a villager keeps its looks when it becomes an
-			// avatar. The Blueprint creates the stream anew for every number, that is why all of them are the first one.
-			const int32 Seed = Visuals[It].AppearanceSeed;
-			const float Random = FRandomStream(Seed).FRand();
-			const int32 HairIndex = Looks.Hair.IsEmpty() ? INDEX_NONE : FRandomStream(Seed).RandRange(0, Looks.Hair.Num() - 1);
+			const float Random = FCropoutInstancedLooks::GetRandom(Visuals[It].AppearanceSeed);
+			const int32 HairIndex = Looks.GetHairIndex(Visuals[It].AppearanceSeed);
 
 			if (Clip.IsValid())
 			{
@@ -328,17 +320,7 @@ void UCropoutInstancedAnimationProcessor::Execute(FMassEntityManager& EntityMana
 				Representation.StaticMeshDescHandle = Outfit;
 			}
 
-			FVillagerInstanceData Data;
-			Data.StartFrame = Clip.StartFrame;
-			Data.EndFrame = Clip.EndFrame;
-			Data.SkinRandom = Random;
-			Data.OutfitShift = Random;
-			Data.HairRange = Random;
-			if (Clip.IsValid())
-			{
-				// The material plays frame (time + offset) modulo length and needs an offset >= 0.
-				Data.TimeOffset = Clip.Length - FMath::Fmod(Animation.ClipStartTime, Clip.Length);
-			}
+			const FCropoutVillagerInstanceData Data(Clip, Animation.ClipStartTime, Random);
 			// Not kept in a variable: registering an outfit may move the array.
 			FMassInstancedStaticMeshInfoArrayView MeshInfos = Subsystem->GetMutableInstancedStaticMeshInfos();
 			MeshInfos[Representation.StaticMeshDescHandle.ToIndex()].AddBatchedCustomData(Data, LODs[It].LODSignificance, Representation.PrevLODSignificance);

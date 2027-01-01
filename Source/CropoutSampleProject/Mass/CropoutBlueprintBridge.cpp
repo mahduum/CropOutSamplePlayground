@@ -1,4 +1,7 @@
 #include "Mass/CropoutBlueprintBridge.h"
+#include "Engine/World.h"
+#include "GameFramework/GameModeBase.h"
+#include "HAL/IConsoleManager.h"
 #include "Mass/CropoutMassTypes.h"
 #include "UObject/EnumProperty.h"
 #include "UObject/StructOnScope.h"
@@ -210,4 +213,24 @@ void SaveInteractables(UObject& GameInstance)
 		Call.Invoke();
 	}
 }
+}
+
+namespace
+{
+	FAutoConsoleCommandWithWorldAndArgs AddFoodCommand(TEXT("Cropout.AddFood"), TEXT("Puts food into the stock. Cropout.AddFood [amount], 500 without one."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Arguments, UWorld* World)
+		{
+			constexpr int32 DefaultAmount = 500;
+			const int32 Amount = Arguments.IsEmpty() ? DefaultAmount : FCString::Atoi(*Arguments[0]);
+			AGameModeBase* GameMode = World ? World->GetAuthGameMode() : nullptr;
+			if (!GameMode || Amount <= 0)
+			{
+				UE_LOG(LogCropoutMass, Warning, TEXT("No food added: needs a running game and an amount above 0."));
+				return;
+			}
+			if (!CropoutBlueprintBridge::AddResource(*GameMode, FCropoutVillagerParameters().FoodResource, Amount))
+			{
+				UE_LOG(LogCropoutMass, Warning, TEXT("No food added: the game mode has no stock."));
+			}
+		}));
 }

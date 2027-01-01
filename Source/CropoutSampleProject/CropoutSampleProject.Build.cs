@@ -45,7 +45,19 @@ public class CropoutSampleProject : ModuleRules
 
 			// Path finding of the villagers (CropoutNavigation): the corridor built around a NavMesh path, and the spatial hash
 			// grid (THierarchicalHashGrid2D) that finds the nearest tree or crop among thousands
-			"NavCorridor", "AIModule"
+			"NavCorridor", "AIModule",
+
+			// Tunnels of the mutants: meshes made while playing, with the same API as the island generator
+			"GeometryCore", "GeometryFramework", "GeometryScriptingCore",
+
+			// Keys for drawing tunnels
+			"EnhancedInput",
+
+			// The tunnels remove the stones and plants of the sea bed that lie in them
+			"Foliage",
+
+			// The attack view hides the widgets of the player meanwhile
+			"UMG"
 		});
 
 		// Uncomment if you are using Slate UI

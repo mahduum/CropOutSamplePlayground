@@ -4,11 +4,46 @@
 #include "CropoutMassSettings.generated.h"
 
 class UCropoutInteractableType;
+class UCropoutMutantData;
 class UDataTable;
 class UMassEntityConfigAsset;
 class UMaterialInterface;
 class UStaticMesh;
 class UTextureRenderTarget2D;
+
+/** What the tunnels of the mutants are made of. The tunnels themselves, where mutants dig and walk, are the same in every case. */
+UENUM()
+enum class ECropoutTunnelShape : uint8
+{
+	/** Nothing is drawn. */
+	None,
+	/** A smooth tube along the course of the tunnel, made while playing. */
+	Procedural
+};
+
+/** How the sonar of the mutants looks in the tunnels. */
+UENUM()
+enum class ECropoutSonarLook : uint8
+{
+	/** Green rings painted on the tunnel walls by the echo material. */
+	Material,
+	/** Violet rings of particles that travel along the tunnels. */
+	Particles,
+	/** The same, but the rings take the shape of the tunnel mesh, whatever it is. Uses a distance field made from the mesh. */
+	ParticlesOnMesh,
+	/** One slow ring travels and leaves a trail of rings behind that stay where they are and fade. They take the shape of the mesh too. */
+	Trail
+};
+
+/** How the player watches a kidnapping. */
+UENUM()
+enum class ECropoutAttackCamera : uint8
+{
+	/** From above like the normal camera, but close, and turned to a random point of the compass. */
+	PlayerCamera,
+	/** Close shots from the side that cut between the mutants. */
+	Cinematic
+};
 
 /**
  * Project Settings > Game > Cropout Mass. Saved in Config/DefaultGame.ini.
@@ -31,6 +66,26 @@ public:
 	/** Its row names are the valid jobs. A villager sent to an actor takes the job named by the actor's first tag. */
 	UPROPERTY(Config, EditAnywhere, Category = "Villagers")
 	TSoftObjectPtr<UDataTable> JobTable;
+
+	/** Day, night and mutants: all their values. Empty: it is always day and there are no mutants. */
+	UPROPERTY(Config, EditAnywhere, Category = "Mutants")
+	TSoftObjectPtr<UCropoutMutantData> MutantData;
+
+	/** More of them, for maps with other rules. The one that lists the map is used. */
+	UPROPERTY(Config, EditAnywhere, Category = "Mutants")
+	TArray<TSoftObjectPtr<UCropoutMutantData>> OtherMutantData;
+
+	/** Read when a game starts. */
+	UPROPERTY(Config, EditAnywhere, Category = "Mutants")
+	ECropoutTunnelShape MutantTunnels = ECropoutTunnelShape::Procedural;
+
+	/** Distances and angles are in the mutant data, under Attack View. Read when an attack starts. */
+	UPROPERTY(Config, EditAnywhere, Category = "Mutants")
+	ECropoutAttackCamera AttackCamera = ECropoutAttackCamera::PlayerCamera;
+
+	/** Interval, speed and the particle systems are in the mutant data, under Attack View. Read when the picture begins. */
+	UPROPERTY(Config, EditAnywhere, Category = "Mutants")
+	ECropoutSonarLook MutantSonar = ECropoutSonarLook::Material;
 
 	/** Half size of the box searched when a point is projected on the NavMesh. */
 	UPROPERTY(Config, EditAnywhere, Category = "Navigation")

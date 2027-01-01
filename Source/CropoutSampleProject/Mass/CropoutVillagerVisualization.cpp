@@ -6,6 +6,8 @@
 #include "MassCommonTypes.h"
 #include "MassExecutionContext.h"
 #include "MassRepresentationFragments.h"
+#include "Segments/CropoutSegmentSubsystem.h"
+#include "Segments/CropoutSegmentViewSubsystem.h"
 
 UCropoutVillagerLODCollectorProcessor::UCropoutVillagerLODCollectorProcessor()
 {
@@ -57,6 +59,31 @@ void UCropoutVillagerVisualizationLODProcessor::ConfigureQueries(const TSharedRe
 void UCropoutVillagerVisualizationLODProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
 	Super::Execute(EntityManager, Context);
+
+	// Below ground everything above the floor looked at is hidden, and the backdrop covers what is deeper. From the surface villagers in the shafts are seen through the holes, and the
+	// ground covers all others.
+	const UCropoutSegmentSubsystem* Segments = UWorld::GetSubsystem<UCropoutSegmentSubsystem>(EntityManager.GetWorld());
+	const UCropoutSegmentViewSubsystem* View = UWorld::GetSubsystem<UCropoutSegmentViewSubsystem>(EntityManager.GetWorld());
+	if (Segments && Segments->IsStarted() && View && !View->AreHolesOpen())
+	{
+		CursorQuery.ForEachEntityChunk(Context, [Floor = View->GetViewFloor()](FMassExecutionContext& ChunkContext)
+		{
+			// Half a corridor above the floor: whoever climbs changes floors in the middle of the ladder.
+			constexpr double Tolerance = CropoutSegments::CorridorHeight * 0.5;
+			const TConstArrayView<FTransformFragment> Transforms = ChunkContext.GetFragmentView<FTransformFragment>();
+			const TArrayView<FMassRepresentationLODFragment> LODs = ChunkContext.GetMutableFragmentView<FMassRepresentationLODFragment>();
+			for (FMassExecutionContext::FEntityIterator It = ChunkContext.CreateEntityIterator(); It; ++It)
+			{
+				const double Height = Transforms[It].GetTransform().GetLocation().Z;
+				const int32 VillagerFloor = FMath::Min(FMath::FloorToInt32((Height + Tolerance) / CropoutSegments::FloorHeight), CropoutSegments::GroundFloor);
+				if (VillagerFloor > Floor)
+				{
+					LODs[It].LOD = EMassLOD::Off;
+					LODs[It].LODSignificance = static_cast<float>(EMassLOD::Off);
+				}
+			}
+		});
+	}
 
 	const UCropoutVillagerSubsystem* Subsystem = UWorld::GetSubsystem<UCropoutVillagerSubsystem>(EntityManager.GetWorld());
 	if (!Subsystem || !Subsystem->GetCursorLocation().IsSet())

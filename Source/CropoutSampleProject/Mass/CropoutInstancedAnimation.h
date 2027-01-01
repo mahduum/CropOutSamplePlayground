@@ -81,6 +81,25 @@ struct FCropoutBakedClip
 	bool IsValid() const { return Length > 0.f; }
 };
 
+/**
+ * Custom data of one instance, in the order the material reads it. The first four belong to the AnimToTexture material
+ * functions, the rest to the M_VillagerInstanced materials. Only floats, Mass copies this as a plain array.
+ */
+struct FCropoutVillagerInstanceData
+{
+	float TimeOffset = 0.f;
+	float PlayRate = 1.f;
+	float StartFrame = 0.f;
+	float EndFrame = 0.f;
+	float SkinRandom = 0.f;
+	float OutfitShift = 0.f;
+	float HairRange = 0.f;
+
+	FCropoutVillagerInstanceData() = default;
+	/** @param Random  the villager's own number between 0 and 1, see FCropoutInstancedLooks::GetRandom */
+	FCropoutVillagerInstanceData(const FCropoutBakedClip& Clip, float ClipStartTime, float Random);
+};
+
 /** Work animation of one job (avatars and instances) and its baked meshes (instances only). */
 USTRUCT(BlueprintType)
 struct FCropoutInstancedJobLook
@@ -151,6 +170,14 @@ struct FCropoutInstancedLooks : public FMassConstSharedFragment
 	TEnumAsByte<EMassLOD::Type> LastLODWithEffects = EMassLOD::Low;
 
 	int32 FindJob(FName Job) const;
+
+	//~ The same random numbers as BP_VillagerAvatar.OnVillagerAssigned, so a villager keeps its looks when it becomes an avatar.
+	//~ The Blueprint creates the stream anew for every number, that is why all of them are the first one.
+	static float GetRandom(const int32 AppearanceSeed) { return FRandomStream(AppearanceSeed).FRand(); }
+	int32 GetHairIndex(const int32 AppearanceSeed) const
+	{
+		return Hair.IsEmpty() ? INDEX_NONE : FRandomStream(AppearanceSeed).RandRange(0, Hair.Num() - 1);
+	}
 
 	/** The one place that decides what a villager plays, for avatars and instances alike. */
 	const FCropoutBakedClip& SelectClip(int32 JobIndex, const FCropoutVillagerFragment& Villager, ECropoutVillagerAction Action, bool bMoving) const;

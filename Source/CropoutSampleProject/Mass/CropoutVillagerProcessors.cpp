@@ -14,6 +14,7 @@
 #include "MassMovementFragments.h"
 #include "MassNavigationFragments.h"
 #include "MassNavigationProcessors.h"
+#include "Segments/CropoutSegmentVillagers.h"
 #include "SmoothOrientation/MassSmoothOrientationProcessors.h"
 
 UCropoutVillagerHungerProcessor::UCropoutVillagerHungerProcessor()
@@ -84,6 +85,7 @@ void UCropoutVillagerGridProcessor::ConfigureQueries(const TSharedRef<FMassEntit
 {
 	VillagerQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadOnly);
 	VillagerQuery.AddRequirement<FCropoutVillagerGridCellFragment>(EMassFragmentAccess::ReadWrite);
+	VillagerQuery.AddTagRequirement<FCropoutBelowGroundTag>(EMassFragmentPresence::None);
 	VillagerQuery.AddConstSharedRequirement<FCropoutVillagerParameters>();
 	VillagerQuery.AddSubsystemRequirement<UCropoutVillagerSubsystem>(EMassFragmentAccess::ReadWrite);
 }
